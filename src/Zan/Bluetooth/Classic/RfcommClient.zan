@@ -6,18 +6,19 @@ using Zan.Bluetooth;
 namespace Zan.Bluetooth.Classic;
 
 // 经典蓝牙 RFCOMM / SPP 串口流客户端，适用于蓝牙小票打印机、扫码枪、工控透传模块。
+[ThreadSafe]
 public class RfcommClient : IDisposable {
     public const string SppServiceUuid = "00001101-0000-1000-8000-00805f9b34fb";
 
-    private IRfcommTransport transport;
-    private bool disposed = false;
+    private readonly IRfcommTransport transport;
+    private AtomicInt disposed = new AtomicInt(0);
 
     public RfcommClient(IRfcommTransport transport = null) {
         this.transport = transport != null ? transport : new PlatformRfcommTransport();
     }
 
     public bool IsConnected {
-        get { return !this.disposed && this.transport.IsConnected(); }
+        get { return this.disposed.Load() == 0 && this.transport.IsConnected(); }
     }
 
     public string TransportName {
@@ -25,7 +26,7 @@ public class RfcommClient : IDisposable {
     }
 
     public bool Connect(string address, int channel = 1, int timeoutMs = 10000) {
-        if (this.disposed) {
+        if (this.disposed.Load() != 0) {
             throw new BluetoothException(BluetoothError.Disconnected, "RfcommClient has been disposed.");
         }
         return this.transport.Connect(BluetoothAddress.Parse(address), channel, timeoutMs);
@@ -67,19 +68,18 @@ public class RfcommClient : IDisposable {
     }
 
     public void Disconnect() {
-        if (!this.disposed) {
+        if (this.disposed.Load() == 0) {
             this.transport.Disconnect();
         }
     }
 
     public void Dispose() {
-        if (this.disposed) { return; }
-        this.disposed = true;
+        if (this.disposed.Exchange(1) != 0) { return; }
         this.transport.Disconnect();
     }
 
     private void EnsureConnected() {
-        if (this.disposed || !this.transport.IsConnected()) {
+        if (this.disposed.Load() != 0 || !this.transport.IsConnected()) {
             throw new BluetoothException(BluetoothError.Disconnected, "RFCOMM client is not connected.");
         }
     }

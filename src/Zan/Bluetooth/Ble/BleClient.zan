@@ -5,11 +5,28 @@ using Zan.Bluetooth;
 
 namespace Zan.Bluetooth.Ble;
 
+// 不可变字节快照，用于跨线程安全传递写载荷。
+[ThreadSafe]
+internal class BlePayloadSnapshot {
+    public readonly byte[] Bytes;
+
+    public BlePayloadSnapshot(byte[] source) {
+        if (source != null && source.Length > 0) {
+            byte[] copy = new byte[source.Length];
+            NativeMemory.Copy((nint)copy, (nint)source, source.Length);
+            this.Bytes = copy;
+        } else {
+            this.Bytes = new byte[0];
+        }
+    }
+}
+
 // BLE GATT 客户端：封装连接生命周期、服务/特征值发现、读写与 Notify/Indicate 订阅。
+[ThreadSafe]
 public class BleClient : IDisposable {
-    private IBluetoothBackend backend;
-    private string deviceId;
-    private bool disposed = false;
+    private readonly IBluetoothBackend backend;
+    private readonly string deviceId;
+    private AtomicInt disposed = new AtomicInt(0);
 
     public Action<string> OnDisconnected;
     public Action<BleNotificationEvent> OnNotification;
@@ -32,14 +49,14 @@ public class BleClient : IDisposable {
 
     public bool IsConnected {
         get {
-            if (this.disposed) { return false; }
+            if (this.disposed.Load() != 0) { return false; }
             return this.Resolve().IsConnected(this.deviceId);
         }
     }
 
     public int Mtu {
         get {
-            if (this.disposed) { return 23; }
+            if (this.disposed.Load() != 0) { return 23; }
             return this.Resolve().GetMtu(this.deviceId);
         }
     }
@@ -58,7 +75,7 @@ public class BleClient : IDisposable {
     }
 
     public void Disconnect() {
-        if (this.disposed) { return; }
+        if (this.disposed.Load() != 0) { return; }
         this.Resolve().Disconnect(this.deviceId);
     }
 
@@ -100,7 +117,8 @@ public class BleClient : IDisposable {
     }
 
     public async bool WriteAsync(string serviceUuid, string charUuid, byte[] data, int timeoutMs = 5000) {
-        return await Task.Run(() => this.Write(serviceUuid, charUuid, data, timeoutMs));
+        BlePayloadSnapshot snap = new BlePayloadSnapshot(data);
+        return await Task.Run(() => this.Write(serviceUuid, charUuid, snap.Bytes, timeoutMs));
     }
 
     public bool WriteWithoutResponse(string serviceUuid, string charUuid, byte[] data, int timeoutMs = 5000) {
@@ -112,7 +130,8 @@ public class BleClient : IDisposable {
     }
 
     public async bool WriteWithoutResponseAsync(string serviceUuid, string charUuid, byte[] data, int timeoutMs = 5000) {
-        return await Task.Run(() => this.WriteWithoutResponse(serviceUuid, charUuid, data, timeoutMs));
+        BlePayloadSnapshot snap = new BlePayloadSnapshot(data);
+        return await Task.Run(() => this.WriteWithoutResponse(serviceUuid, charUuid, snap.Bytes, timeoutMs));
     }
 
     public bool Subscribe(string serviceUuid, string charUuid, Action<BleNotificationEvent> handler = null, int timeoutMs = 5000) {
@@ -142,15 +161,14 @@ public class BleClient : IDisposable {
     }
 
     public void Dispose() {
-        if (this.disposed) { return; }
-        this.disposed = true;
+        if (this.disposed.Exchange(1) != 0) { return; }
         this.OnDisconnected = null;
         this.OnNotification = null;
         this.Resolve().Disconnect(this.deviceId);
     }
 
     private void EnsureNotDisposed() {
-        if (this.disposed) {
+        if (this.disposed.Load() != 0) {
             throw new BluetoothException(BluetoothError.Disconnected, "BleClient has been disposed.");
         }
     }
