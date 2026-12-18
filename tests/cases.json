@@ -1,0 +1,7 @@
+{
+  "bluetooth_core": {
+    "arc": true,
+    "out": "tests/conformance/bluetooth_core.out",
+    "src": "tests/conformance/bluetooth_core.zan"
+  }
+}
