@@ -7,7 +7,7 @@ namespace Zan.Bluetooth.Classic;
 // 全平台经典蓝牙 RFCOMM 原生传输（Linux 内核 AF_BLUETOOTH、Windows Winsock2 AF_BTH、
 // macOS IOBluetooth 框架动态检测；iOS 等平台诚实返回 Unsupported）。
 public class PlatformRfcommTransport : IRfcommTransport {
-    #if LINUX
+    #if LINUX && !ANDROID && !OHOS
     private int sockFd = -1;
     private static bool libLoaded = false;
     private static nint fnSocket = (nint)0;
@@ -51,7 +51,7 @@ public class PlatformRfcommTransport : IRfcommTransport {
     #endif
 
     public string TransportName() {
-        #if LINUX
+        #if LINUX && !ANDROID && !OHOS
         return "Linux.RFCOMM";
         #elif WINDOWS
         return "Windows.RFCOMM";
@@ -66,7 +66,7 @@ public class PlatformRfcommTransport : IRfcommTransport {
         if (address == null || address.Value.Length == 0 || channel < 1 || channel > 30) {
             throw new BluetoothException(BluetoothError.InvalidArgument, "Invalid RFCOMM address or channel (1..30).");
         }
-        #if LINUX
+        #if LINUX && !ANDROID && !OHOS
         if (!PlatformRfcommTransport.EnsureLinuxSocket()) {
             throw new BluetoothException(BluetoothError.Unsupported, "Failed to load libc socket symbols.");
         }
@@ -106,7 +106,7 @@ public class PlatformRfcommTransport : IRfcommTransport {
     }
 
     public void Disconnect() {
-        #if LINUX
+        #if LINUX && !ANDROID && !OHOS
         if (this.sockFd >= 0 && PlatformRfcommTransport.fnClose != (nint)0) {
             NativeMemory.InvokeWithCC<int>("c", PlatformRfcommTransport.fnClose, this.sockFd);
             this.sockFd = -1;
@@ -115,7 +115,7 @@ public class PlatformRfcommTransport : IRfcommTransport {
     }
 
     public bool IsConnected() {
-        #if LINUX
+        #if LINUX && !ANDROID && !OHOS
         return this.sockFd >= 0;
         #else
         return false;
@@ -123,7 +123,7 @@ public class PlatformRfcommTransport : IRfcommTransport {
     }
 
     public int Write(byte[] data, int offset, int count) {
-        #if LINUX
+        #if LINUX && !ANDROID && !OHOS
         if (this.sockFd < 0) { throw new BluetoothException(BluetoothError.Disconnected, "RFCOMM not connected."); }
         if (data == null || count <= 0 || offset < 0 || offset + count > data.Length) { return 0; }
         long n = NativeMemory.InvokeWithCC<long>("c", PlatformRfcommTransport.fnWrite, this.sockFd, (nint)data + (nint)offset, (long)count);
@@ -135,7 +135,7 @@ public class PlatformRfcommTransport : IRfcommTransport {
     }
 
     public int Read(byte[] buffer, int offset, int count, int timeoutMs) {
-        #if LINUX
+        #if LINUX && !ANDROID && !OHOS
         if (this.sockFd < 0) { throw new BluetoothException(BluetoothError.Disconnected, "RFCOMM not connected."); }
         if (buffer == null || count <= 0 || offset < 0 || offset + count > buffer.Length) { return 0; }
         long n = NativeMemory.InvokeWithCC<long>("c", PlatformRfcommTransport.fnRead, this.sockFd, (nint)buffer + (nint)offset, (long)count);
