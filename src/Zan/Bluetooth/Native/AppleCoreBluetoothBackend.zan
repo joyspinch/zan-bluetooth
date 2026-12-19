@@ -119,7 +119,7 @@ public class AppleCoreBluetoothBackend : IBluetoothBackend {
         if (nsStr == (nint)0) { return ""; }
         nint cstr = AppleCoreBluetoothBackend.Msg0(nsStr, "UTF8String");
         if (cstr == (nint)0) { return ""; }
-        string s = Marshal.PtrToStringUtf8(cstr);
+        string? s = Marshal.PtrToStringUtf8(cstr);
         return s != null ? s : "";
     }
 
