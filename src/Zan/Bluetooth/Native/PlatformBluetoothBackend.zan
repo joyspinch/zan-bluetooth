@@ -9,10 +9,10 @@ public class PlatformBluetoothBackend {
         return new AppleCoreBluetoothBackend();
         #elif WINDOWS
         return new WindowsBluetoothBackend();
-        #elif LINUX
-        return new LinuxBluezBackend();
         #elif ANDROID
         return new AndroidBluetoothBackend();
+        #elif LINUX && !ANDROID && !OHOS
+        return new LinuxBluezBackend();
         #else
         return new UnsupportedBluetoothBackend();
         #endif
