@@ -53,10 +53,6 @@ public class PlatformRfcommTransport : IRfcommTransport {
     public string TransportName() {
         #if LINUX && !ANDROID && !OHOS
         return "Linux.RFCOMM";
-        #elif WINDOWS
-        return "Windows.RFCOMM";
-        #elif MACOS
-        return "macOS.IOBluetooth";
         #else
         return "Unsupported";
         #endif
