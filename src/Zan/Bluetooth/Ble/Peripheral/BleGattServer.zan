@@ -68,7 +68,7 @@ public class BleGattServer {
         this.SetValue(sNorm, cNorm, data);
         List<Action<BleNotificationEvent>> targets = new List<Action<BleNotificationEvent>>();
         lock (this.sync) {
-            foreach (string k in this.subscribers.Keys) {
+            foreach (string k in this.subscribers) {
                 if (k.EndsWith(suffix)) {
                     targets.Add(this.subscribers[k]);
                 }

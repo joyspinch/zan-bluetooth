@@ -252,7 +252,7 @@ public class MockBluetoothBackend : IBluetoothBackend {
     private void RemoveSubscriptionsForDeviceLocked(string deviceId) {
         string prefix = deviceId + "|";
         List<string> toRemove = new List<string>();
-        foreach (string k in this.subscriptions.Keys) {
+        foreach (string k in this.subscriptions) {
             if (k.StartsWith(prefix)) {
                 toRemove.Add(k);
             }
