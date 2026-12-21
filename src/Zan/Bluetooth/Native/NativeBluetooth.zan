@@ -1,0 +1,363 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Zan.Bluetooth;
+using Zan.Bluetooth.Ble;
+
+namespace Zan.Bluetooth.Native;
+
+// 编译期直连平台原生蓝牙栈（Apple CoreBluetooth / Windows BluetoothAPIs / Linux BlueZ / Android），零运行期虚接口分发。
+internal static partial class NativeBluetooth {
+#if WINDOWS
+    private static bool winLoaded = false;
+    private static nint bthLib = (nint)0;
+    private static nint kernel32 = (nint)0;
+    private static nint fnFindFirstRadio = (nint)0;
+    private static nint fnFindRadioClose = (nint)0;
+    private static nint fnGetRadioInfo = (nint)0;
+    private static nint fnCloseHandle = (nint)0;
+
+    private static bool EnsureWindowsLoaded() {
+        if (NativeBluetooth.winLoaded) {
+            return NativeBluetooth.fnFindFirstRadio != (nint)0;
+        }
+        NativeBluetooth.winLoaded = true;
+        NativeBluetooth.bthLib = Interop.Load("BluetoothAPIs.dll");
+        NativeBluetooth.kernel32 = Interop.Load("kernel32.dll");
+        if (NativeBluetooth.bthLib != (nint)0) {
+            NativeBluetooth.fnFindFirstRadio = Interop.Symbol(NativeBluetooth.bthLib, "BluetoothFindFirstRadio");
+            NativeBluetooth.fnFindRadioClose = Interop.Symbol(NativeBluetooth.bthLib, "BluetoothFindRadioClose");
+            NativeBluetooth.fnGetRadioInfo = Interop.Symbol(NativeBluetooth.bthLib, "BluetoothGetRadioInfo");
+        }
+        if (NativeBluetooth.kernel32 != (nint)0) {
+            NativeBluetooth.fnCloseHandle = Interop.Symbol(NativeBluetooth.kernel32, "CloseHandle");
+        }
+        return NativeBluetooth.fnFindFirstRadio != (nint)0;
+    }
+#elif LINUX && !ANDROID && !OHOS
+    private static bool linuxLoaded = false;
+    private static bool linuxScanning = false;
+    private static nint dbusLib = (nint)0;
+    private static nint fnBusGet = (nint)0;
+    private static nint fnErrorInit = (nint)0;
+    private static nint fnErrorFree = (nint)0;
+    private static nint fnMsgNewMethodCall = (nint)0;
+    private static nint fnSendWithReplyAndBlock = (nint)0;
+    private static nint fnMsgUnref = (nint)0;
+
+    private static bool EnsureLinuxLoaded() {
+        if (NativeBluetooth.linuxLoaded) {
+            return NativeBluetooth.fnBusGet != (nint)0;
+        }
+        NativeBluetooth.linuxLoaded = true;
+        NativeBluetooth.dbusLib = Interop.Load("libdbus-1.so.3");
+        if (NativeBluetooth.dbusLib == (nint)0) {
+            NativeBluetooth.dbusLib = Interop.Load("libdbus-1.so");
+        }
+        if (NativeBluetooth.dbusLib != (nint)0) {
+            NativeBluetooth.fnBusGet = Interop.Symbol(NativeBluetooth.dbusLib, "dbus_bus_get");
+            NativeBluetooth.fnErrorInit = Interop.Symbol(NativeBluetooth.dbusLib, "dbus_error_init");
+            NativeBluetooth.fnErrorFree = Interop.Symbol(NativeBluetooth.dbusLib, "dbus_error_free");
+            NativeBluetooth.fnMsgNewMethodCall = Interop.Symbol(NativeBluetooth.dbusLib, "dbus_message_new_method_call");
+            NativeBluetooth.fnSendWithReplyAndBlock = Interop.Symbol(NativeBluetooth.dbusLib, "dbus_connection_send_with_reply_and_block");
+            NativeBluetooth.fnMsgUnref = Interop.Symbol(NativeBluetooth.dbusLib, "dbus_message_unref");
+        }
+        return NativeBluetooth.fnBusGet != (nint)0;
+    }
+
+    private static bool CallBluezAdapterMethod(string methodName) {
+        if (!NativeBluetooth.EnsureLinuxLoaded()) { return false; }
+        if (NativeBluetooth.fnMsgNewMethodCall == (nint)0 || NativeBluetooth.fnSendWithReplyAndBlock == (nint)0) {
+            return false;
+        }
+        nint errBuf = NativeMemory.Alloc(64);
+        if (errBuf == (nint)0) { return false; }
+        NativeMemory.Fill(errBuf, 0, 64);
+        nint pDest = Marshal.StringToHGlobalUtf8("org.bluez");
+        nint pPath = Marshal.StringToHGlobalUtf8("/org/bluez/hci0");
+        nint pIface = Marshal.StringToHGlobalUtf8("org.bluez.Adapter1");
+        nint pMethod = Marshal.StringToHGlobalUtf8(methodName);
+        try {
+            if (NativeBluetooth.fnErrorInit != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", NativeBluetooth.fnErrorInit, errBuf);
+            }
+            nint conn = NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.fnBusGet, 1, errBuf);
+            if (conn == (nint)0) { return false; }
+            nint msg = NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.fnMsgNewMethodCall, pDest, pPath, pIface, pMethod);
+            if (msg == (nint)0) { return false; }
+            nint reply = NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.fnSendWithReplyAndBlock, conn, msg, 3000, errBuf);
+            if (NativeBluetooth.fnMsgUnref != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", NativeBluetooth.fnMsgUnref, msg);
+                if (reply != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", NativeBluetooth.fnMsgUnref, reply);
+                }
+            }
+            return reply != (nint)0;
+        } finally {
+            if (NativeBluetooth.fnErrorFree != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", NativeBluetooth.fnErrorFree, errBuf);
+            }
+            NativeMemory.Free(errBuf);
+            Marshal.FreeHGlobal(pDest);
+            Marshal.FreeHGlobal(pPath);
+            Marshal.FreeHGlobal(pIface);
+            Marshal.FreeHGlobal(pMethod);
+        }
+    }
+#endif
+
+    public static string BackendName() {
+#if APPLE
+        return NativeBluetooth.AppleBackendName();
+#elif WINDOWS
+        return "Windows.WinRT";
+#elif ANDROID
+        return "Android.Jni";
+#elif LINUX && !ANDROID && !OHOS
+        return "Linux.BlueZ";
+#else
+        return "Unsupported";
+#endif
+    }
+
+    public static BluetoothAdapterState AdapterState() {
+#if APPLE
+        return NativeBluetooth.AppleAdapterState();
+#elif WINDOWS
+        if (!NativeBluetooth.EnsureWindowsLoaded()) {
+            return BluetoothAdapterState.Unsupported;
+        }
+        nint findParams = NativeMemory.Alloc(8);
+        nint radioHandleBuf = NativeMemory.Alloc(8);
+        if (findParams == (nint)0 || radioHandleBuf == (nint)0) {
+            if (findParams != (nint)0) { NativeMemory.Free(findParams); }
+            if (radioHandleBuf != (nint)0) { NativeMemory.Free(radioHandleBuf); }
+            return BluetoothAdapterState.Unknown;
+        }
+        try {
+            Marshal.WriteInt32(findParams, 0, 4);
+            Marshal.WriteIntPtr(radioHandleBuf, 0, (nint)0);
+            nint hFind = NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.fnFindFirstRadio, findParams, radioHandleBuf);
+            if (hFind == (nint)0) {
+                return BluetoothAdapterState.PoweredOff;
+            }
+            nint hRadio = Marshal.ReadIntPtr(radioHandleBuf, 0);
+            if (NativeBluetooth.fnFindRadioClose != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", NativeBluetooth.fnFindRadioClose, hFind);
+            }
+            if (hRadio != (nint)0 && NativeBluetooth.fnCloseHandle != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", NativeBluetooth.fnCloseHandle, hRadio);
+            }
+            return BluetoothAdapterState.PoweredOn;
+        } finally {
+            NativeMemory.Free(findParams);
+            NativeMemory.Free(radioHandleBuf);
+        }
+#elif ANDROID
+        return BluetoothAdapterState.Unknown;
+#elif LINUX && !ANDROID && !OHOS
+        if (!Directory.Exists("/sys/class/bluetooth/hci0")) {
+            return BluetoothAdapterState.Unsupported;
+        }
+        try {
+            if (File.Exists("/sys/class/bluetooth/hci0/rfkill0/state")) {
+                string s = File.ReadAllText("/sys/class/bluetooth/hci0/rfkill0/state").Trim();
+                if (s == "0") { return BluetoothAdapterState.PoweredOff; }
+            }
+        } catch (Exception _ex) {
+        }
+        return NativeBluetooth.EnsureLinuxLoaded() ? BluetoothAdapterState.PoweredOn : BluetoothAdapterState.Unknown;
+#else
+        return BluetoothAdapterState.Unsupported;
+#endif
+    }
+
+    public static string AdapterName() {
+#if APPLE
+        return NativeBluetooth.AppleAdapterName();
+#elif WINDOWS
+        if (!NativeBluetooth.EnsureWindowsLoaded() || NativeBluetooth.fnGetRadioInfo == (nint)0) {
+            return "";
+        }
+        nint findParams = NativeMemory.Alloc(8);
+        nint radioHandleBuf = NativeMemory.Alloc(8);
+        nint radioInfo = NativeMemory.Alloc(520);
+        if (findParams == (nint)0 || radioHandleBuf == (nint)0 || radioInfo == (nint)0) {
+            if (findParams != (nint)0) { NativeMemory.Free(findParams); }
+            if (radioHandleBuf != (nint)0) { NativeMemory.Free(radioHandleBuf); }
+            if (radioInfo != (nint)0) { NativeMemory.Free(radioInfo); }
+            return "";
+        }
+        try {
+            Marshal.WriteInt32(findParams, 0, 4);
+            Marshal.WriteIntPtr(radioHandleBuf, 0, (nint)0);
+            nint hFind = NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.fnFindFirstRadio, findParams, radioHandleBuf);
+            if (hFind == (nint)0) { return ""; }
+            nint hRadio = Marshal.ReadIntPtr(radioHandleBuf, 0);
+            string name = "";
+            if (hRadio != (nint)0) {
+                NativeMemory.Fill(radioInfo, 0, 520);
+                Marshal.WriteInt32(radioInfo, 0, 520);
+                int rc = NativeMemory.InvokeWithCC<int>("c", NativeBluetooth.fnGetRadioInfo, hRadio, radioInfo);
+                if (rc == 0) {
+                    byte[] ascii = new byte[248];
+                    int count = 0;
+                    for (int i = 0; i < 248; i = i + 1) {
+                        int ch = (Marshal.ReadByte(radioInfo, 16 + i * 2) & 255)
+                            | ((Marshal.ReadByte(radioInfo, 16 + i * 2 + 1) & 255) << 8);
+                        if (ch == 0) { break; }
+                        if (ch < 128) {
+                            ascii[count] = (byte)ch;
+                            count = count + 1;
+                        }
+                    }
+                    if (count > 0) {
+                        byte[] exact = new byte[count];
+                        NativeMemory.Copy((nint)exact, (nint)ascii, count);
+                        name = Encoding.UTF8.GetString(exact);
+                    }
+                }
+                if (NativeBluetooth.fnCloseHandle != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", NativeBluetooth.fnCloseHandle, hRadio);
+                }
+            }
+            if (NativeBluetooth.fnFindRadioClose != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", NativeBluetooth.fnFindRadioClose, hFind);
+            }
+            return name;
+        } finally {
+            NativeMemory.Free(findParams);
+            NativeMemory.Free(radioHandleBuf);
+            NativeMemory.Free(radioInfo);
+        }
+#elif LINUX && !ANDROID && !OHOS
+        if (!Directory.Exists("/sys/class/bluetooth/hci0")) { return ""; }
+        try {
+            if (File.Exists("/sys/class/bluetooth/hci0/name")) {
+                return File.ReadAllText("/sys/class/bluetooth/hci0/name").Trim();
+            }
+        } catch (Exception _ex) {
+            return "hci0";
+        }
+        return "hci0";
+#else
+        return "";
+#endif
+    }
+
+    public static bool StartScan(BleScanFilter filter, Action<BleDeviceInfo> onDevice) {
+#if APPLE
+        return NativeBluetooth.AppleStartScan(filter, onDevice);
+#elif WINDOWS
+        throw new BluetoothException(BluetoothError.Unsupported, "Windows WinRT BLE scanner requires Windows Runtime activation; use BluetoothAdapter.CreateSimulated in headless tests.");
+#elif LINUX && !ANDROID && !OHOS
+        if (NativeBluetooth.AdapterState() != BluetoothAdapterState.PoweredOn) { return false; }
+        bool ok = NativeBluetooth.CallBluezAdapterMethod("StartDiscovery");
+        NativeBluetooth.linuxScanning = ok;
+        return ok;
+#else
+        return false;
+#endif
+    }
+
+    public static void StopScan() {
+#if APPLE
+        NativeBluetooth.AppleStopScan();
+#elif LINUX && !ANDROID && !OHOS
+        if (NativeBluetooth.linuxScanning) {
+            NativeBluetooth.CallBluezAdapterMethod("StopDiscovery");
+            NativeBluetooth.linuxScanning = false;
+        }
+#endif
+    }
+
+    public static bool IsScanning() {
+#if APPLE
+        return NativeBluetooth.AppleIsScanning();
+#elif LINUX && !ANDROID && !OHOS
+        return NativeBluetooth.linuxScanning;
+#else
+        return false;
+#endif
+    }
+
+    public static bool Connect(string deviceId, int timeoutMs, Action<string> onDisconnected) {
+#if APPLE
+        return NativeBluetooth.AppleConnect(deviceId, timeoutMs, onDisconnected);
+#else
+        throw new BluetoothException(BluetoothError.Unsupported, "Native BLE GATT connection is not active on this platform.");
+#endif
+    }
+
+    public static void Disconnect(string deviceId) {
+#if APPLE
+        NativeBluetooth.AppleDisconnect(deviceId);
+#endif
+    }
+
+    public static bool IsConnected(string deviceId) {
+#if APPLE
+        return NativeBluetooth.AppleIsConnected(deviceId);
+#else
+        return false;
+#endif
+    }
+
+    public static int GetMtu(string deviceId) {
+#if APPLE
+        return NativeBluetooth.AppleGetMtu(deviceId);
+#else
+        return 23;
+#endif
+    }
+
+    public static int ReadRssi(string deviceId, int timeoutMs) {
+#if APPLE
+        return NativeBluetooth.AppleReadRssi(deviceId, timeoutMs);
+#else
+        throw new BluetoothException(BluetoothError.Unsupported, "Native BLE ReadRssi is not active on this platform.");
+#endif
+    }
+
+    public static List<BleServiceInfo> DiscoverServices(string deviceId, int timeoutMs) {
+#if APPLE
+        return NativeBluetooth.AppleDiscoverServices(deviceId, timeoutMs);
+#else
+        throw new BluetoothException(BluetoothError.Unsupported, "Native BLE DiscoverServices is not active on this platform.");
+#endif
+    }
+
+    public static byte[] ReadCharacteristic(string deviceId, string serviceUuid, string charUuid, int timeoutMs) {
+#if APPLE
+        return NativeBluetooth.AppleReadCharacteristic(deviceId, serviceUuid, charUuid, timeoutMs);
+#else
+        throw new BluetoothException(BluetoothError.Unsupported, "Native BLE ReadCharacteristic is not active on this platform.");
+#endif
+    }
+
+    public static bool WriteCharacteristic(string deviceId, string serviceUuid, string charUuid, byte[] data, bool withResponse, int timeoutMs) {
+#if APPLE
+        return NativeBluetooth.AppleWriteCharacteristic(deviceId, serviceUuid, charUuid, data, withResponse, timeoutMs);
+#else
+        throw new BluetoothException(BluetoothError.Unsupported, "Native BLE WriteCharacteristic is not active on this platform.");
+#endif
+    }
+
+    public static bool SubscribeCharacteristic(string deviceId, string serviceUuid, string charUuid, Action<BleNotificationEvent> onNotification, int timeoutMs) {
+#if APPLE
+        return NativeBluetooth.AppleSubscribeCharacteristic(deviceId, serviceUuid, charUuid, onNotification, timeoutMs);
+#else
+        throw new BluetoothException(BluetoothError.Unsupported, "Native BLE SubscribeCharacteristic is not active on this platform.");
+#endif
+    }
+
+    public static bool UnsubscribeCharacteristic(string deviceId, string serviceUuid, string charUuid, int timeoutMs) {
+#if APPLE
+        return NativeBluetooth.AppleUnsubscribeCharacteristic(deviceId, serviceUuid, charUuid, timeoutMs);
+#else
+        return false;
+#endif
+    }
+}

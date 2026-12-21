@@ -24,47 +24,46 @@ internal class BlePayloadSnapshot {
 // BLE GATT 客户端：封装连接生命周期、服务/特征值发现、读写与 Notify/Indicate 订阅。
 [ThreadSafe]
 public class BleClient : IDisposable {
-    private readonly IBluetoothBackend backend;
+    private readonly BluetoothAdapter adapter;
     private readonly string deviceId;
     private AtomicInt disposed = new AtomicInt(0);
 
     public Action<string> OnDisconnected;
     public Action<BleNotificationEvent> OnNotification;
 
-    public BleClient(string deviceId, IBluetoothBackend backend = null) {
+    public BleClient(string deviceId, BluetoothAdapter adapter = null) {
         if (deviceId == null || deviceId.Length == 0) {
             throw new BluetoothException(BluetoothError.InvalidArgument, "Device ID cannot be empty.");
         }
         this.deviceId = deviceId;
-        this.backend = backend;
+        this.adapter = adapter;
     }
 
     public string DeviceId {
         get { return this.deviceId; }
     }
 
-    private IBluetoothBackend Resolve() {
-        return this.backend != null ? this.backend : BluetoothBackendRegistry.Current();
+    private BluetoothAdapter Resolve() {
+        return this.adapter != null ? this.adapter : BluetoothAdapter.Default();
     }
 
     public bool IsConnected {
         get {
             if (this.disposed.Load() != 0) { return false; }
-            return this.Resolve().IsConnected(this.deviceId);
+            return this.Resolve().IsDeviceConnected(this.deviceId);
         }
     }
 
     public int Mtu {
         get {
             if (this.disposed.Load() != 0) { return 23; }
-            return this.Resolve().GetMtu(this.deviceId);
+            return this.Resolve().GetDeviceMtu(this.deviceId);
         }
     }
 
     public bool Connect(int timeoutMs = 10000) {
         this.EnsureNotDisposed();
-        IBluetoothBackend b = this.Resolve();
-        return b.Connect(this.deviceId, timeoutMs > 0 ? timeoutMs : 10000, (string id) => {
+        return this.Resolve().ConnectDevice(this.deviceId, timeoutMs > 0 ? timeoutMs : 10000, (string id) => {
             Action<string> cb = this.OnDisconnected;
             if (cb != null) { cb(id); }
         });
@@ -76,12 +75,12 @@ public class BleClient : IDisposable {
 
     public void Disconnect() {
         if (this.disposed.Load() != 0) { return; }
-        this.Resolve().Disconnect(this.deviceId);
+        this.Resolve().DisconnectDevice(this.deviceId);
     }
 
     public int ReadRssi(int timeoutMs = 5000) {
         this.EnsureConnected();
-        return this.Resolve().ReadRssi(this.deviceId, timeoutMs > 0 ? timeoutMs : 5000);
+        return this.Resolve().ReadDeviceRssi(this.deviceId, timeoutMs > 0 ? timeoutMs : 5000);
     }
 
     public async int ReadRssiAsync(int timeoutMs = 5000) {
@@ -90,7 +89,7 @@ public class BleClient : IDisposable {
 
     public List<BleServiceInfo> DiscoverServices(int timeoutMs = 10000) {
         this.EnsureConnected();
-        return this.Resolve().DiscoverServices(this.deviceId, timeoutMs > 0 ? timeoutMs : 10000);
+        return this.Resolve().DiscoverDeviceServices(this.deviceId, timeoutMs > 0 ? timeoutMs : 10000);
     }
 
     public async List<BleServiceInfo> DiscoverServicesAsync(int timeoutMs = 10000) {
@@ -101,7 +100,7 @@ public class BleClient : IDisposable {
         this.EnsureConnected();
         string sUuid = BluetoothUuid.Parse(serviceUuid).Value;
         string cUuid = BluetoothUuid.Parse(charUuid).Value;
-        return this.Resolve().ReadCharacteristic(this.deviceId, sUuid, cUuid, timeoutMs > 0 ? timeoutMs : 5000);
+        return this.Resolve().ReadDeviceCharacteristic(this.deviceId, sUuid, cUuid, timeoutMs > 0 ? timeoutMs : 5000);
     }
 
     public async byte[] ReadAsync(string serviceUuid, string charUuid, int timeoutMs = 5000) {
@@ -113,7 +112,7 @@ public class BleClient : IDisposable {
         string sUuid = BluetoothUuid.Parse(serviceUuid).Value;
         string cUuid = BluetoothUuid.Parse(charUuid).Value;
         byte[] payload = data != null ? data : new byte[0];
-        return this.Resolve().WriteCharacteristic(this.deviceId, sUuid, cUuid, payload, true, timeoutMs > 0 ? timeoutMs : 5000);
+        return this.Resolve().WriteDeviceCharacteristic(this.deviceId, sUuid, cUuid, payload, true, timeoutMs > 0 ? timeoutMs : 5000);
     }
 
     public async bool WriteAsync(string serviceUuid, string charUuid, byte[] data, int timeoutMs = 5000) {
@@ -126,7 +125,7 @@ public class BleClient : IDisposable {
         string sUuid = BluetoothUuid.Parse(serviceUuid).Value;
         string cUuid = BluetoothUuid.Parse(charUuid).Value;
         byte[] payload = data != null ? data : new byte[0];
-        return this.Resolve().WriteCharacteristic(this.deviceId, sUuid, cUuid, payload, false, timeoutMs > 0 ? timeoutMs : 5000);
+        return this.Resolve().WriteDeviceCharacteristic(this.deviceId, sUuid, cUuid, payload, false, timeoutMs > 0 ? timeoutMs : 5000);
     }
 
     public async bool WriteWithoutResponseAsync(string serviceUuid, string charUuid, byte[] data, int timeoutMs = 5000) {
@@ -138,7 +137,7 @@ public class BleClient : IDisposable {
         this.EnsureConnected();
         string sUuid = BluetoothUuid.Parse(serviceUuid).Value;
         string cUuid = BluetoothUuid.Parse(charUuid).Value;
-        return this.Resolve().SubscribeCharacteristic(this.deviceId, sUuid, cUuid, (BleNotificationEvent ev) => {
+        return this.Resolve().SubscribeDeviceCharacteristic(this.deviceId, sUuid, cUuid, (BleNotificationEvent ev) => {
             if (handler != null) { handler(ev); }
             Action<BleNotificationEvent> globalCb = this.OnNotification;
             if (globalCb != null) { globalCb(ev); }
@@ -153,7 +152,7 @@ public class BleClient : IDisposable {
         this.EnsureConnected();
         string sUuid = BluetoothUuid.Parse(serviceUuid).Value;
         string cUuid = BluetoothUuid.Parse(charUuid).Value;
-        return this.Resolve().UnsubscribeCharacteristic(this.deviceId, sUuid, cUuid, timeoutMs > 0 ? timeoutMs : 5000);
+        return this.Resolve().UnsubscribeDeviceCharacteristic(this.deviceId, sUuid, cUuid, timeoutMs > 0 ? timeoutMs : 5000);
     }
 
     public async bool UnsubscribeAsync(string serviceUuid, string charUuid, int timeoutMs = 5000) {
@@ -164,7 +163,7 @@ public class BleClient : IDisposable {
         if (this.disposed.Exchange(1) != 0) { return; }
         this.OnDisconnected = null;
         this.OnNotification = null;
-        this.Resolve().Disconnect(this.deviceId);
+        this.Resolve().DisconnectDevice(this.deviceId);
     }
 
     private void EnsureNotDisposed() {
@@ -175,7 +174,7 @@ public class BleClient : IDisposable {
 
     private void EnsureConnected() {
         this.EnsureNotDisposed();
-        if (!this.Resolve().IsConnected(this.deviceId)) {
+        if (!this.Resolve().IsDeviceConnected(this.deviceId)) {
             throw new BluetoothException(BluetoothError.Disconnected, "BLE device is not connected: " + this.deviceId);
         }
     }

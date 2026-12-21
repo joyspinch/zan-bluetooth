@@ -1,0 +1,784 @@
+#if APPLE
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Zan.Bluetooth;
+using Zan.Bluetooth.Ble;
+
+namespace Zan.Bluetooth.Native;
+
+// macOS / iOS 纯 Zan CoreBluetooth 原生绑定分片（动态加载 libobjc / CoreBluetooth / Foundation / libdispatch，零 C/C++ 胶水）。
+internal static partial class NativeBluetooth {
+    private static object cbSync = new object();
+    private static bool cbLoaded = false;
+    private static bool cbInitOk = false;
+
+    private static nint objcLib = (nint)0;
+    private static nint sysLib = (nint)0;
+    private static nint foundationLib = (nint)0;
+    private static nint cbLib = (nint)0;
+
+    private static nint fnGetClass = (nint)0;
+    private static nint fnSel = (nint)0;
+    private static nint fnSend = (nint)0;
+    private static nint fnAllocClass = (nint)0;
+    private static nint fnAddMethod = (nint)0;
+    private static nint fnRegClass = (nint)0;
+    private static nint fnDispatchQueueCreate = (nint)0;
+
+    private static nint delegateCls = (nint)0;
+    private static nint delegateObj = (nint)0;
+    private static nint queueObj = (nint)0;
+    private static nint centralObj = (nint)0;
+
+    private static int cbState = 0;
+    private static bool stateReady = false;
+    private static bool cbScanning = false;
+    private static Action<BleDeviceInfo> scanCallback;
+
+    private static Dict<string, nint> peripherals = new Dict<string, nint>();
+    private static Dict<string, bool> connectedSet = new Dict<string, bool>();
+    private static Dict<string, Action<string>> disconnectCallbacks = new Dict<string, Action<string>>();
+    private static Dict<string, Action<BleNotificationEvent>> notifyCallbacks = new Dict<string, Action<BleNotificationEvent>>();
+
+    private static bool connectDone = false;
+    private static bool connectOk = false;
+    private static string connectTargetId = "";
+
+    private static bool discoverDone = false;
+    private static string discoverTargetId = "";
+    private static int pendingCharServices = 0;
+
+    private static bool readDone = false;
+    private static bool readOk = false;
+    private static byte[] readValue = new byte[0];
+    private static string readKey = "";
+
+    private static bool writeDone = false;
+    private static bool writeOk = false;
+    private static string writeKey = "";
+
+    private static bool notifyDone = false;
+    private static bool notifyOk = false;
+    private static string notifyKey = "";
+
+    private static bool rssiDone = false;
+    private static bool rssiOk = false;
+    private static int rssiValue = -127;
+
+    private static nint Cls(string name) {
+        if (NativeBluetooth.fnGetClass == (nint)0) { return (nint)0; }
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.fnGetClass, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static nint Sel(string name) {
+        if (NativeBluetooth.fnSel == (nint)0) { return (nint)0; }
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.fnSel, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static nint Msg0(nint obj, string sel) {
+        if (obj == (nint)0 || NativeBluetooth.fnSend == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.fnSend, obj, NativeBluetooth.Sel(sel));
+    }
+
+    private static nint Msg1(nint obj, string sel, nint a0) {
+        if (obj == (nint)0 || NativeBluetooth.fnSend == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.fnSend, obj, NativeBluetooth.Sel(sel), a0);
+    }
+
+    private static nint Msg2(nint obj, string sel, nint a0, nint a1) {
+        if (obj == (nint)0 || NativeBluetooth.fnSend == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.fnSend, obj, NativeBluetooth.Sel(sel), a0, a1);
+    }
+
+    private static nint Msg3(nint obj, string sel, nint a0, nint a1, nint a2) {
+        if (obj == (nint)0 || NativeBluetooth.fnSend == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.fnSend, obj, NativeBluetooth.Sel(sel), a0, a1, a2);
+    }
+
+    private static nint NsString(string text) {
+        nint cls = NativeBluetooth.Cls("NSString");
+        if (cls == (nint)0) { return (nint)0; }
+        nint utf8 = Marshal.StringToHGlobalUtf8(text != null ? text : "");
+        if (utf8 == (nint)0) { return (nint)0; }
+        try { return NativeBluetooth.Msg1(cls, "stringWithUTF8String:", utf8); }
+        finally { Marshal.FreeHGlobal(utf8); }
+    }
+
+    private static string ReadNsString(nint nsStr) {
+        if (nsStr == (nint)0) { return ""; }
+        nint cstr = NativeBluetooth.Msg0(nsStr, "UTF8String");
+        if (cstr == (nint)0) { return ""; }
+        string? s = Marshal.PtrToStringUtf8(cstr);
+        return s != null ? s : "";
+    }
+
+    private static byte[] ReadNsData(nint nsData) {
+        if (nsData == (nint)0) { return new byte[0]; }
+        long len = (long)NativeBluetooth.Msg0(nsData, "length");
+        if (len <= 0L || len > 65536L) { return new byte[0]; }
+        nint ptr = NativeBluetooth.Msg0(nsData, "bytes");
+        if (ptr == (nint)0) { return new byte[0]; }
+        byte[] buf = new byte[(int)len];
+        NativeMemory.Copy((nint)buf, ptr, (int)len);
+        return buf;
+    }
+
+    private static nint MakeNsData(byte[] data) {
+        nint cls = NativeBluetooth.Cls("NSData");
+        if (cls == (nint)0) { return (nint)0; }
+        if (data == null || data.Length == 0) {
+            return NativeBluetooth.Msg0(cls, "data");
+        }
+        return NativeBluetooth.Msg2(cls, "dataWithBytes:length:", (nint)data, (nint)data.Length);
+    }
+
+    private static string ReadCbUuid(nint cbUuid) {
+        if (cbUuid == (nint)0) { return ""; }
+        string raw = NativeBluetooth.ReadNsString(NativeBluetooth.Msg0(cbUuid, "UUIDString"));
+        string norm = BluetoothUuid.Normalize(raw);
+        return norm.Length > 0 ? norm : raw;
+    }
+
+    private static string PeripheralId(nint peripheral) {
+        if (peripheral == (nint)0) { return ""; }
+        nint uuid = NativeBluetooth.Msg0(peripheral, "identifier");
+        if (uuid == (nint)0) { return ""; }
+        return NativeBluetooth.ReadNsString(NativeBluetooth.Msg0(uuid, "UUIDString"));
+    }
+
+    private static void AddMethod(nint cls, string selector, nint fn, string sig) {
+        nint types = Marshal.StringToHGlobalUtf8(sig);
+        if (types == (nint)0) { return; }
+        try {
+            NativeMemory.InvokeWithCC<int>("c", NativeBluetooth.fnAddMethod, cls, NativeBluetooth.Sel(selector), fn, types);
+        } finally {
+            Marshal.FreeHGlobal(types);
+        }
+    }
+
+    private static bool EnsureAppleLoaded() {
+        lock (NativeBluetooth.cbSync) {
+            if (NativeBluetooth.cbLoaded) { return NativeBluetooth.cbInitOk; }
+            NativeBluetooth.cbLoaded = true;
+
+            NativeBluetooth.objcLib = Interop.Load("/usr/lib/libobjc.A.dylib");
+            NativeBluetooth.sysLib = Interop.Load("/usr/lib/libSystem.B.dylib");
+            NativeBluetooth.foundationLib = Interop.Load("/System/Library/Frameworks/Foundation.framework/Foundation");
+            NativeBluetooth.cbLib = Interop.Load("/System/Library/Frameworks/CoreBluetooth.framework/CoreBluetooth");
+            if (NativeBluetooth.objcLib == (nint)0 || NativeBluetooth.cbLib == (nint)0) {
+                return false;
+            }
+
+            NativeBluetooth.fnGetClass = Interop.Symbol(NativeBluetooth.objcLib, "objc_getClass");
+            NativeBluetooth.fnSel = Interop.Symbol(NativeBluetooth.objcLib, "sel_registerName");
+            NativeBluetooth.fnSend = Interop.Symbol(NativeBluetooth.objcLib, "objc_msgSend");
+            NativeBluetooth.fnAllocClass = Interop.Symbol(NativeBluetooth.objcLib, "objc_allocateClassPair");
+            NativeBluetooth.fnAddMethod = Interop.Symbol(NativeBluetooth.objcLib, "class_addMethod");
+            NativeBluetooth.fnRegClass = Interop.Symbol(NativeBluetooth.objcLib, "objc_registerClassPair");
+            if (NativeBluetooth.sysLib != (nint)0) {
+                NativeBluetooth.fnDispatchQueueCreate = Interop.Symbol(NativeBluetooth.sysLib, "dispatch_queue_create");
+            }
+            if (NativeBluetooth.fnSend == (nint)0 || NativeBluetooth.fnAllocClass == (nint)0) {
+                return false;
+            }
+
+            nint nsObj = NativeBluetooth.Cls("NSObject");
+            nint cbMgrCls = NativeBluetooth.Cls("CBCentralManager");
+            if (nsObj == (nint)0 || cbMgrCls == (nint)0) { return false; }
+
+            nint clsName = Marshal.StringToHGlobalUtf8("ZanCbCentralDelegate");
+            NativeBluetooth.delegateCls = NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.fnAllocClass, nsObj, clsName, 0L);
+            Marshal.FreeHGlobal(clsName);
+            if (NativeBluetooth.delegateCls == (nint)0) {
+                NativeBluetooth.delegateCls = NativeBluetooth.Cls("ZanCbCentralDelegate");
+            } else {
+                NativeBluetooth.AddMethod(NativeBluetooth.delegateCls, "centralManagerDidUpdateState:", NativeMemory.FunctionPointer(NativeBluetooth.OnCentralState), "v@:@");
+                NativeBluetooth.AddMethod(NativeBluetooth.delegateCls, "centralManager:didDiscoverPeripheral:advertisementData:RSSI:", NativeMemory.FunctionPointer(NativeBluetooth.OnDiscoverPeripheral), "v@:@@@@");
+                NativeBluetooth.AddMethod(NativeBluetooth.delegateCls, "centralManager:didConnectPeripheral:", NativeMemory.FunctionPointer(NativeBluetooth.OnConnectPeripheral), "v@:@@");
+                NativeBluetooth.AddMethod(NativeBluetooth.delegateCls, "centralManager:didFailToConnectPeripheral:error:", NativeMemory.FunctionPointer(NativeBluetooth.OnFailConnectPeripheral), "v@:@@@");
+                NativeBluetooth.AddMethod(NativeBluetooth.delegateCls, "centralManager:didDisconnectPeripheral:error:", NativeMemory.FunctionPointer(NativeBluetooth.OnDisconnectPeripheral), "v@:@@@");
+                NativeBluetooth.AddMethod(NativeBluetooth.delegateCls, "peripheral:didDiscoverServices:", NativeMemory.FunctionPointer(NativeBluetooth.OnDiscoverServices), "v@:@@");
+                NativeBluetooth.AddMethod(NativeBluetooth.delegateCls, "peripheral:didDiscoverCharacteristicsForService:error:", NativeMemory.FunctionPointer(NativeBluetooth.OnDiscoverCharacteristics), "v@:@@@");
+                NativeBluetooth.AddMethod(NativeBluetooth.delegateCls, "peripheral:didUpdateValueForCharacteristic:error:", NativeMemory.FunctionPointer(NativeBluetooth.OnUpdateValue), "v@:@@@");
+                NativeBluetooth.AddMethod(NativeBluetooth.delegateCls, "peripheral:didWriteValueForCharacteristic:error:", NativeMemory.FunctionPointer(NativeBluetooth.OnWriteValue), "v@:@@@");
+                NativeBluetooth.AddMethod(NativeBluetooth.delegateCls, "peripheral:didUpdateNotificationStateForCharacteristic:error:", NativeMemory.FunctionPointer(NativeBluetooth.OnUpdateNotifyState), "v@:@@@");
+                NativeBluetooth.AddMethod(NativeBluetooth.delegateCls, "peripheral:didReadRSSI:error:", NativeMemory.FunctionPointer(NativeBluetooth.OnReadRssi), "v@:@@@");
+                NativeMemory.InvokeWithCC<int>("c", NativeBluetooth.fnRegClass, NativeBluetooth.delegateCls);
+            }
+
+            NativeBluetooth.delegateObj = NativeBluetooth.Msg0(NativeBluetooth.delegateCls, "new");
+            if (NativeBluetooth.delegateObj == (nint)0) { return false; }
+
+            if (NativeBluetooth.fnDispatchQueueCreate != (nint)0) {
+                nint qLabel = Marshal.StringToHGlobalUtf8("org.zan.bluetooth.central");
+                if (qLabel != (nint)0) {
+                    NativeBluetooth.queueObj = NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.fnDispatchQueueCreate, qLabel, (nint)0);
+                    Marshal.FreeHGlobal(qLabel);
+                }
+            }
+
+            nint allocMgr = NativeBluetooth.Msg0(cbMgrCls, "alloc");
+            NativeBluetooth.centralObj = NativeBluetooth.Msg2(allocMgr, "initWithDelegate:queue:", NativeBluetooth.delegateObj, NativeBluetooth.queueObj);
+            if (NativeBluetooth.centralObj == (nint)0) { return false; }
+
+            NativeBluetooth.cbState = (int)NativeBluetooth.Msg0(NativeBluetooth.centralObj, "state");
+            if (NativeBluetooth.cbState != 0) {
+                NativeBluetooth.stateReady = true;
+            }
+            NativeBluetooth.cbInitOk = true;
+            return true;
+        }
+    }
+
+    private static BluetoothAdapterState MapState(int raw) {
+        if (raw == 1) { return BluetoothAdapterState.Resetting; }
+        if (raw == 2) { return BluetoothAdapterState.Unsupported; }
+        if (raw == 3) { return BluetoothAdapterState.Unauthorized; }
+        if (raw == 4) { return BluetoothAdapterState.PoweredOff; }
+        if (raw == 5) { return BluetoothAdapterState.PoweredOn; }
+        return BluetoothAdapterState.Unknown;
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnCentralState(nint self, nint cmd, nint central) {
+        int st = (int)NativeBluetooth.Msg0(central, "state");
+        lock (NativeBluetooth.cbSync) {
+            NativeBluetooth.cbState = st;
+            NativeBluetooth.stateReady = true;
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnDiscoverPeripheral(nint self, nint cmd, nint central, nint peripheral, nint advDict, nint rssiNum) {
+        string id = NativeBluetooth.PeripheralId(peripheral);
+        if (id.Length == 0) { return; }
+        string name = NativeBluetooth.ReadNsString(NativeBluetooth.Msg0(peripheral, "name"));
+        int rssi = rssiNum != (nint)0 ? (int)NativeBluetooth.Msg0(rssiNum, "intValue") : -127;
+
+        BleAdvertisement adv = new BleAdvertisement();
+        bool connectable = true;
+        if (advDict != (nint)0) {
+            nint localNameObj = NativeBluetooth.Msg1(advDict, "objectForKey:", NativeBluetooth.NsString("kCBAdvDataLocalName"));
+            if (localNameObj != (nint)0) {
+                adv.LocalName = NativeBluetooth.ReadNsString(localNameObj);
+                if (name.Length == 0) { name = adv.LocalName; }
+            }
+            nint connObj = NativeBluetooth.Msg1(advDict, "objectForKey:", NativeBluetooth.NsString("kCBAdvDataIsConnectable"));
+            if (connObj != (nint)0) {
+                connectable = ((int)NativeBluetooth.Msg0(connObj, "intValue")) != 0;
+                adv.Connectable = connectable;
+            }
+            nint txObj = NativeBluetooth.Msg1(advDict, "objectForKey:", NativeBluetooth.NsString("kCBAdvDataTxPowerLevel"));
+            if (txObj != (nint)0) {
+                adv.TxPowerLevel = (int)NativeBluetooth.Msg0(txObj, "intValue");
+                adv.HasTxPower = true;
+            }
+            nint svcArr = NativeBluetooth.Msg1(advDict, "objectForKey:", NativeBluetooth.NsString("kCBAdvDataServiceUUIDs"));
+            if (svcArr != (nint)0) {
+                long cnt = (long)NativeBluetooth.Msg0(svcArr, "count");
+                for (long i = 0L; i < cnt; i = i + 1L) {
+                    nint item = NativeBluetooth.Msg1(svcArr, "objectAtIndex:", (nint)i);
+                    string u = NativeBluetooth.ReadCbUuid(item);
+                    if (u.Length > 0) { adv.AddServiceUuid(u); }
+                }
+            }
+            nint mfgObj = NativeBluetooth.Msg1(advDict, "objectForKey:", NativeBluetooth.NsString("kCBAdvDataManufacturerData"));
+            if (mfgObj != (nint)0) {
+                byte[] mfgBytes = NativeBluetooth.ReadNsData(mfgObj);
+                if (mfgBytes.Length >= 2) {
+                    int companyId = (mfgBytes[0] & 255) | ((mfgBytes[1] & 255) << 8);
+                    int payloadLen = mfgBytes.Length - 2;
+                    byte[] payload = new byte[payloadLen];
+                    if (payloadLen > 0) {
+                        NativeMemory.Copy((nint)payload, (nint)mfgBytes + (nint)2, payloadLen);
+                    }
+                    adv.ManufacturerData[companyId] = payload;
+                }
+            }
+        }
+
+        Action<BleDeviceInfo> cb = null;
+        lock (NativeBluetooth.cbSync) {
+            if (!NativeBluetooth.peripherals.ContainsKey(id)) {
+                NativeBluetooth.Msg0(peripheral, "retain");
+                NativeBluetooth.peripherals[id] = peripheral;
+            }
+            cb = NativeBluetooth.scanCallback;
+        }
+        if (cb != null) {
+            cb(new BleDeviceInfo(id, id, name, rssi, connectable, adv));
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnConnectPeripheral(nint self, nint cmd, nint central, nint peripheral) {
+        string id = NativeBluetooth.PeripheralId(peripheral);
+        NativeBluetooth.Msg1(peripheral, "setDelegate:", NativeBluetooth.delegateObj);
+        lock (NativeBluetooth.cbSync) {
+            NativeBluetooth.connectedSet[id] = true;
+            if (NativeBluetooth.connectTargetId == id) {
+                NativeBluetooth.connectOk = true;
+                NativeBluetooth.connectDone = true;
+            }
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnFailConnectPeripheral(nint self, nint cmd, nint central, nint peripheral, nint error) {
+        string id = NativeBluetooth.PeripheralId(peripheral);
+        lock (NativeBluetooth.cbSync) {
+            if (NativeBluetooth.connectTargetId == id) {
+                NativeBluetooth.connectOk = false;
+                NativeBluetooth.connectDone = true;
+            }
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnDisconnectPeripheral(nint self, nint cmd, nint central, nint peripheral, nint error) {
+        string id = NativeBluetooth.PeripheralId(peripheral);
+        Action<string> cb = null;
+        lock (NativeBluetooth.cbSync) {
+            NativeBluetooth.connectedSet.Remove(id);
+            if (NativeBluetooth.disconnectCallbacks.ContainsKey(id)) {
+                cb = NativeBluetooth.disconnectCallbacks[id];
+                NativeBluetooth.disconnectCallbacks.Remove(id);
+            }
+        }
+        if (cb != null) { cb(id); }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnDiscoverServices(nint self, nint cmd, nint peripheral, nint error) {
+        string id = NativeBluetooth.PeripheralId(peripheral);
+        if (error != (nint)0) {
+            lock (NativeBluetooth.cbSync) {
+                if (NativeBluetooth.discoverTargetId == id) {
+                    NativeBluetooth.discoverDone = true;
+                }
+            }
+            return;
+        }
+        nint services = NativeBluetooth.Msg0(peripheral, "services");
+        long count = services != (nint)0 ? (long)NativeBluetooth.Msg0(services, "count") : 0L;
+        if (count <= 0L) {
+            lock (NativeBluetooth.cbSync) {
+                if (NativeBluetooth.discoverTargetId == id) {
+                    NativeBluetooth.discoverDone = true;
+                }
+            }
+            return;
+        }
+        lock (NativeBluetooth.cbSync) {
+            if (NativeBluetooth.discoverTargetId == id) {
+                NativeBluetooth.pendingCharServices = (int)count;
+            }
+        }
+        for (long i = 0L; i < count; i = i + 1L) {
+            nint svc = NativeBluetooth.Msg1(services, "objectAtIndex:", (nint)i);
+            NativeBluetooth.Msg2(peripheral, "discoverCharacteristics:forService:", (nint)0, svc);
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnDiscoverCharacteristics(nint self, nint cmd, nint peripheral, nint service, nint error) {
+        string id = NativeBluetooth.PeripheralId(peripheral);
+        lock (NativeBluetooth.cbSync) {
+            if (NativeBluetooth.discoverTargetId == id) {
+                NativeBluetooth.pendingCharServices = NativeBluetooth.pendingCharServices - 1;
+                if (NativeBluetooth.pendingCharServices <= 0) {
+                    NativeBluetooth.discoverDone = true;
+                }
+            }
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnUpdateValue(nint self, nint cmd, nint peripheral, nint characteristic, nint error) {
+        string id = NativeBluetooth.PeripheralId(peripheral);
+        nint svc = NativeBluetooth.Msg0(characteristic, "service");
+        string sUuid = NativeBluetooth.ReadCbUuid(NativeBluetooth.Msg0(svc, "UUID"));
+        string cUuid = NativeBluetooth.ReadCbUuid(NativeBluetooth.Msg0(characteristic, "UUID"));
+        byte[] val = error == (nint)0 ? NativeBluetooth.ReadNsData(NativeBluetooth.Msg0(characteristic, "value")) : new byte[0];
+        string key = id + "|" + sUuid + "|" + cUuid;
+
+        Action<BleNotificationEvent> subCb = null;
+        lock (NativeBluetooth.cbSync) {
+            if (!NativeBluetooth.readDone && NativeBluetooth.readKey == key) {
+                NativeBluetooth.readOk = (error == (nint)0);
+                NativeBluetooth.readValue = val;
+                NativeBluetooth.readDone = true;
+            }
+            if (error == (nint)0 && NativeBluetooth.notifyCallbacks.ContainsKey(key)) {
+                subCb = NativeBluetooth.notifyCallbacks[key];
+            }
+        }
+        if (subCb != null) {
+            subCb(new BleNotificationEvent(id, sUuid, cUuid, val));
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnWriteValue(nint self, nint cmd, nint peripheral, nint characteristic, nint error) {
+        string id = NativeBluetooth.PeripheralId(peripheral);
+        nint svc = NativeBluetooth.Msg0(characteristic, "service");
+        string sUuid = NativeBluetooth.ReadCbUuid(NativeBluetooth.Msg0(svc, "UUID"));
+        string cUuid = NativeBluetooth.ReadCbUuid(NativeBluetooth.Msg0(characteristic, "UUID"));
+        string key = id + "|" + sUuid + "|" + cUuid;
+        lock (NativeBluetooth.cbSync) {
+            if (!NativeBluetooth.writeDone && NativeBluetooth.writeKey == key) {
+                NativeBluetooth.writeOk = (error == (nint)0);
+                NativeBluetooth.writeDone = true;
+            }
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnUpdateNotifyState(nint self, nint cmd, nint peripheral, nint characteristic, nint error) {
+        string id = NativeBluetooth.PeripheralId(peripheral);
+        nint svc = NativeBluetooth.Msg0(characteristic, "service");
+        string sUuid = NativeBluetooth.ReadCbUuid(NativeBluetooth.Msg0(svc, "UUID"));
+        string cUuid = NativeBluetooth.ReadCbUuid(NativeBluetooth.Msg0(characteristic, "UUID"));
+        string key = id + "|" + sUuid + "|" + cUuid;
+        lock (NativeBluetooth.cbSync) {
+            if (!NativeBluetooth.notifyDone && NativeBluetooth.notifyKey == key) {
+                NativeBluetooth.notifyOk = (error == (nint)0);
+                NativeBluetooth.notifyDone = true;
+            }
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnReadRssi(nint self, nint cmd, nint peripheral, nint rssiNum, nint error) {
+        int rssi = (error == (nint)0 && rssiNum != (nint)0) ? (int)NativeBluetooth.Msg0(rssiNum, "intValue") : -127;
+        lock (NativeBluetooth.cbSync) {
+            NativeBluetooth.rssiValue = rssi;
+            NativeBluetooth.rssiOk = (error == (nint)0);
+            NativeBluetooth.rssiDone = true;
+        }
+    }
+
+    internal static string AppleBackendName() {
+#if IOS
+        return "iOS.CoreBluetooth";
+#else
+        return "macOS.CoreBluetooth";
+#endif
+    }
+
+    internal static BluetoothAdapterState AppleAdapterState() {
+        if (!NativeBluetooth.EnsureAppleLoaded()) {
+            return BluetoothAdapterState.Unsupported;
+        }
+        long deadline = Stopwatch.GetMilliseconds() + 1000L;
+        while (Stopwatch.GetMilliseconds() < deadline) {
+            lock (NativeBluetooth.cbSync) {
+                if (NativeBluetooth.stateReady) {
+                    return NativeBluetooth.MapState(NativeBluetooth.cbState);
+                }
+            }
+            Thread.Sleep(10);
+        }
+        lock (NativeBluetooth.cbSync) {
+            int raw = (int)NativeBluetooth.Msg0(NativeBluetooth.centralObj, "state");
+            return NativeBluetooth.MapState(raw);
+        }
+    }
+
+    internal static string AppleAdapterName() {
+        return NativeBluetooth.EnsureAppleLoaded() ? "Apple CoreBluetooth" : "";
+    }
+
+    internal static bool AppleStartScan(BleScanFilter filter, Action<BleDeviceInfo> onDevice) {
+        if (NativeBluetooth.AppleAdapterState() != BluetoothAdapterState.PoweredOn) { return false; }
+        lock (NativeBluetooth.cbSync) {
+            NativeBluetooth.scanCallback = onDevice;
+            NativeBluetooth.cbScanning = true;
+        }
+        NativeBluetooth.Msg2(NativeBluetooth.centralObj, "scanForPeripheralsWithServices:options:", (nint)0, (nint)0);
+        return true;
+    }
+
+    internal static void AppleStopScan() {
+        lock (NativeBluetooth.cbSync) {
+            NativeBluetooth.cbScanning = false;
+            NativeBluetooth.scanCallback = null;
+        }
+        if (NativeBluetooth.centralObj != (nint)0) {
+            NativeBluetooth.Msg0(NativeBluetooth.centralObj, "stopScan");
+        }
+    }
+
+    internal static bool AppleIsScanning() {
+        lock (NativeBluetooth.cbSync) { return NativeBluetooth.cbScanning; }
+    }
+
+    private static nint LookupPeripheral(string deviceId) {
+        lock (NativeBluetooth.cbSync) {
+            if (NativeBluetooth.peripherals.ContainsKey(deviceId)) {
+                return NativeBluetooth.peripherals[deviceId];
+            }
+        }
+        return (nint)0;
+    }
+
+    internal static bool AppleConnect(string deviceId, int timeoutMs, Action<string> onDisconnected) {
+        if (!NativeBluetooth.EnsureAppleLoaded()) {
+            throw new BluetoothException(BluetoothError.Unsupported, "CoreBluetooth failed to load.");
+        }
+        nint p = NativeBluetooth.LookupPeripheral(deviceId);
+        if (p == (nint)0) {
+            throw new BluetoothException(BluetoothError.DeviceNotFound, "Peripheral not discovered: " + deviceId);
+        }
+        lock (NativeBluetooth.cbSync) {
+            NativeBluetooth.connectTargetId = deviceId;
+            NativeBluetooth.connectDone = false;
+            NativeBluetooth.connectOk = false;
+            if (onDisconnected != null) {
+                NativeBluetooth.disconnectCallbacks[deviceId] = onDisconnected;
+            }
+        }
+        NativeBluetooth.Msg2(NativeBluetooth.centralObj, "connectPeripheral:options:", p, (nint)0);
+        long deadline = Stopwatch.GetMilliseconds() + (long)(timeoutMs > 0 ? timeoutMs : 10000);
+        while (Stopwatch.GetMilliseconds() < deadline) {
+            lock (NativeBluetooth.cbSync) {
+                if (NativeBluetooth.connectDone) {
+                    if (!NativeBluetooth.connectOk) {
+                        throw new BluetoothException(BluetoothError.ConnectionFailed, "CoreBluetooth failed to connect: " + deviceId);
+                    }
+                    return true;
+                }
+            }
+            Thread.Sleep(5);
+        }
+        throw new BluetoothException(BluetoothError.Timeout, "BLE connection timed out: " + deviceId);
+    }
+
+    internal static void AppleDisconnect(string deviceId) {
+        nint p = NativeBluetooth.LookupPeripheral(deviceId);
+        if (p != (nint)0 && NativeBluetooth.centralObj != (nint)0) {
+            NativeBluetooth.Msg1(NativeBluetooth.centralObj, "cancelPeripheralConnection:", p);
+        }
+        lock (NativeBluetooth.cbSync) {
+            NativeBluetooth.connectedSet.Remove(deviceId);
+        }
+    }
+
+    internal static bool AppleIsConnected(string deviceId) {
+        lock (NativeBluetooth.cbSync) {
+            return NativeBluetooth.connectedSet.ContainsKey(deviceId);
+        }
+    }
+
+    internal static int AppleGetMtu(string deviceId) {
+        nint p = NativeBluetooth.LookupPeripheral(deviceId);
+        if (p == (nint)0) { return 23; }
+        long maxLen = (long)NativeBluetooth.Msg1(p, "maximumWriteValueLengthForType:", (nint)1);
+        return maxLen > 0L ? (int)maxLen + 3 : 23;
+    }
+
+    internal static int AppleReadRssi(string deviceId, int timeoutMs) {
+        nint p = NativeBluetooth.LookupPeripheral(deviceId);
+        if (p == (nint)0) {
+            throw new BluetoothException(BluetoothError.DeviceNotFound, "Peripheral not found: " + deviceId);
+        }
+        lock (NativeBluetooth.cbSync) {
+            NativeBluetooth.rssiDone = false;
+            NativeBluetooth.rssiOk = false;
+        }
+        NativeBluetooth.Msg0(p, "readRSSI");
+        long deadline = Stopwatch.GetMilliseconds() + (long)(timeoutMs > 0 ? timeoutMs : 5000);
+        while (Stopwatch.GetMilliseconds() < deadline) {
+            lock (NativeBluetooth.cbSync) {
+                if (NativeBluetooth.rssiDone) {
+                    if (!NativeBluetooth.rssiOk) {
+                        throw new BluetoothException(BluetoothError.IoError, "Failed to read RSSI.");
+                    }
+                    return NativeBluetooth.rssiValue;
+                }
+            }
+            Thread.Sleep(5);
+        }
+        throw new BluetoothException(BluetoothError.Timeout, "ReadRssi timed out.");
+    }
+
+    internal static List<BleServiceInfo> AppleDiscoverServices(string deviceId, int timeoutMs) {
+        nint p = NativeBluetooth.LookupPeripheral(deviceId);
+        if (p == (nint)0) {
+            throw new BluetoothException(BluetoothError.DeviceNotFound, "Peripheral not found: " + deviceId);
+        }
+        lock (NativeBluetooth.cbSync) {
+            NativeBluetooth.discoverTargetId = deviceId;
+            NativeBluetooth.discoverDone = false;
+            NativeBluetooth.pendingCharServices = 0;
+        }
+        NativeBluetooth.Msg1(p, "discoverServices:", (nint)0);
+        long deadline = Stopwatch.GetMilliseconds() + (long)(timeoutMs > 0 ? timeoutMs : 10000);
+        while (Stopwatch.GetMilliseconds() < deadline) {
+            lock (NativeBluetooth.cbSync) {
+                if (NativeBluetooth.discoverDone) {
+                    return NativeBluetooth.SnapshotServices(p);
+                }
+            }
+            Thread.Sleep(5);
+        }
+        throw new BluetoothException(BluetoothError.Timeout, "DiscoverServices timed out.");
+    }
+
+    private static List<BleServiceInfo> SnapshotServices(nint peripheral) {
+        List<BleServiceInfo> result = new List<BleServiceInfo>();
+        nint services = NativeBluetooth.Msg0(peripheral, "services");
+        if (services == (nint)0) { return result; }
+        long sCount = (long)NativeBluetooth.Msg0(services, "count");
+        for (long i = 0L; i < sCount; i = i + 1L) {
+            nint svc = NativeBluetooth.Msg1(services, "objectAtIndex:", (nint)i);
+            string sUuid = NativeBluetooth.ReadCbUuid(NativeBluetooth.Msg0(svc, "UUID"));
+            bool isPrimary = (((int)NativeBluetooth.Msg0(svc, "isPrimary")) & 255) != 0;
+            BleServiceInfo sInfo = new BleServiceInfo(sUuid, isPrimary);
+            nint chars = NativeBluetooth.Msg0(svc, "characteristics");
+            if (chars != (nint)0) {
+                long cCount = (long)NativeBluetooth.Msg0(chars, "count");
+                for (long j = 0L; j < cCount; j = j + 1L) {
+                    nint ch = NativeBluetooth.Msg1(chars, "objectAtIndex:", (nint)j);
+                    string cUuid = NativeBluetooth.ReadCbUuid(NativeBluetooth.Msg0(ch, "UUID"));
+                    int props = (int)NativeBluetooth.Msg0(ch, "properties");
+                    sInfo.Characteristics.Add(new BleCharacteristicInfo(sUuid, cUuid, props));
+                }
+            }
+            result.Add(sInfo);
+        }
+        return result;
+    }
+
+    private static nint FindCbCharacteristic(nint peripheral, string serviceUuid, string charUuid) {
+        string sNorm = BluetoothUuid.Normalize(serviceUuid);
+        string cNorm = BluetoothUuid.Normalize(charUuid);
+        nint services = NativeBluetooth.Msg0(peripheral, "services");
+        if (services == (nint)0) { return (nint)0; }
+        long sCount = (long)NativeBluetooth.Msg0(services, "count");
+        for (long i = 0L; i < sCount; i = i + 1L) {
+            nint svc = NativeBluetooth.Msg1(services, "objectAtIndex:", (nint)i);
+            string sUuid = NativeBluetooth.ReadCbUuid(NativeBluetooth.Msg0(svc, "UUID"));
+            if (sUuid != sNorm) { continue; }
+            nint chars = NativeBluetooth.Msg0(svc, "characteristics");
+            if (chars == (nint)0) { return (nint)0; }
+            long cCount = (long)NativeBluetooth.Msg0(chars, "count");
+            for (long j = 0L; j < cCount; j = j + 1L) {
+                nint ch = NativeBluetooth.Msg1(chars, "objectAtIndex:", (nint)j);
+                string cUuid = NativeBluetooth.ReadCbUuid(NativeBluetooth.Msg0(ch, "UUID"));
+                if (cUuid == cNorm) { return ch; }
+            }
+        }
+        return (nint)0;
+    }
+
+    internal static byte[] AppleReadCharacteristic(string deviceId, string serviceUuid, string charUuid, int timeoutMs) {
+        nint p = NativeBluetooth.LookupPeripheral(deviceId);
+        if (p == (nint)0) { throw new BluetoothException(BluetoothError.DeviceNotFound, "Peripheral not found."); }
+        nint ch = NativeBluetooth.FindCbCharacteristic(p, serviceUuid, charUuid);
+        if (ch == (nint)0) { throw new BluetoothException(BluetoothError.CharacteristicNotFound, "Characteristic not found."); }
+        string key = deviceId + "|" + BluetoothUuid.Normalize(serviceUuid) + "|" + BluetoothUuid.Normalize(charUuid);
+        lock (NativeBluetooth.cbSync) {
+            NativeBluetooth.readKey = key;
+            NativeBluetooth.readDone = false;
+            NativeBluetooth.readOk = false;
+            NativeBluetooth.readValue = new byte[0];
+        }
+        NativeBluetooth.Msg1(p, "readValueForCharacteristic:", ch);
+        long deadline = Stopwatch.GetMilliseconds() + (long)(timeoutMs > 0 ? timeoutMs : 5000);
+        while (Stopwatch.GetMilliseconds() < deadline) {
+            lock (NativeBluetooth.cbSync) {
+                if (NativeBluetooth.readDone) {
+                    if (!NativeBluetooth.readOk) {
+                        throw new BluetoothException(BluetoothError.IoError, "CoreBluetooth read failed.");
+                    }
+                    return NativeBluetooth.readValue;
+                }
+            }
+            Thread.Sleep(5);
+        }
+        throw new BluetoothException(BluetoothError.Timeout, "ReadCharacteristic timed out.");
+    }
+
+    internal static bool AppleWriteCharacteristic(string deviceId, string serviceUuid, string charUuid, byte[] data, bool withResponse, int timeoutMs) {
+        nint p = NativeBluetooth.LookupPeripheral(deviceId);
+        if (p == (nint)0) { throw new BluetoothException(BluetoothError.DeviceNotFound, "Peripheral not found."); }
+        nint ch = NativeBluetooth.FindCbCharacteristic(p, serviceUuid, charUuid);
+        if (ch == (nint)0) { throw new BluetoothException(BluetoothError.CharacteristicNotFound, "Characteristic not found."); }
+        nint nsData = NativeBluetooth.MakeNsData(data);
+        if (nsData == (nint)0) { throw new BluetoothException(BluetoothError.IoError, "Failed to allocate NSData."); }
+
+        if (!withResponse) {
+            NativeBluetooth.Msg3(p, "writeValue:forCharacteristic:type:", nsData, ch, (nint)1);
+            return true;
+        }
+        string key = deviceId + "|" + BluetoothUuid.Normalize(serviceUuid) + "|" + BluetoothUuid.Normalize(charUuid);
+        lock (NativeBluetooth.cbSync) {
+            NativeBluetooth.writeKey = key;
+            NativeBluetooth.writeDone = false;
+            NativeBluetooth.writeOk = false;
+        }
+        NativeBluetooth.Msg3(p, "writeValue:forCharacteristic:type:", nsData, ch, (nint)0);
+        long deadline = Stopwatch.GetMilliseconds() + (long)(timeoutMs > 0 ? timeoutMs : 5000);
+        while (Stopwatch.GetMilliseconds() < deadline) {
+            lock (NativeBluetooth.cbSync) {
+                if (NativeBluetooth.writeDone) {
+                    if (!NativeBluetooth.writeOk) {
+                        throw new BluetoothException(BluetoothError.IoError, "CoreBluetooth write failed.");
+                    }
+                    return true;
+                }
+            }
+            Thread.Sleep(5);
+        }
+        throw new BluetoothException(BluetoothError.Timeout, "WriteCharacteristic timed out.");
+    }
+
+    internal static bool AppleSubscribeCharacteristic(string deviceId, string serviceUuid, string charUuid, Action<BleNotificationEvent> onNotification, int timeoutMs) {
+        nint p = NativeBluetooth.LookupPeripheral(deviceId);
+        if (p == (nint)0) { throw new BluetoothException(BluetoothError.DeviceNotFound, "Peripheral not found."); }
+        nint ch = NativeBluetooth.FindCbCharacteristic(p, serviceUuid, charUuid);
+        if (ch == (nint)0) { throw new BluetoothException(BluetoothError.CharacteristicNotFound, "Characteristic not found."); }
+        string key = deviceId + "|" + BluetoothUuid.Normalize(serviceUuid) + "|" + BluetoothUuid.Normalize(charUuid);
+        lock (NativeBluetooth.cbSync) {
+            NativeBluetooth.notifyCallbacks[key] = onNotification;
+            NativeBluetooth.notifyKey = key;
+            NativeBluetooth.notifyDone = false;
+            NativeBluetooth.notifyOk = false;
+        }
+        NativeBluetooth.Msg2(p, "setNotifyValue:forCharacteristic:", (nint)1, ch);
+        long deadline = Stopwatch.GetMilliseconds() + (long)(timeoutMs > 0 ? timeoutMs : 5000);
+        while (Stopwatch.GetMilliseconds() < deadline) {
+            lock (NativeBluetooth.cbSync) {
+                if (NativeBluetooth.notifyDone) {
+                    return NativeBluetooth.notifyOk;
+                }
+            }
+            Thread.Sleep(5);
+        }
+        throw new BluetoothException(BluetoothError.Timeout, "SubscribeCharacteristic timed out.");
+    }
+
+    internal static bool AppleUnsubscribeCharacteristic(string deviceId, string serviceUuid, string charUuid, int timeoutMs) {
+        nint p = NativeBluetooth.LookupPeripheral(deviceId);
+        string key = deviceId + "|" + BluetoothUuid.Normalize(serviceUuid) + "|" + BluetoothUuid.Normalize(charUuid);
+        lock (NativeBluetooth.cbSync) {
+            NativeBluetooth.notifyCallbacks.Remove(key);
+        }
+        if (p == (nint)0) { return false; }
+        nint ch = NativeBluetooth.FindCbCharacteristic(p, serviceUuid, charUuid);
+        if (ch == (nint)0) { return false; }
+        NativeBluetooth.Msg2(p, "setNotifyValue:forCharacteristic:", (nint)0, ch);
+        return true;
+    }
+}
+#endif

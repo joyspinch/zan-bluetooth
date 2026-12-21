@@ -1,35 +1,202 @@
 using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using Zan.Bluetooth;
 
 namespace Zan.Bluetooth.Classic;
 
-// 经典蓝牙 RFCOMM / SPP 串口流客户端，适用于蓝牙小票打印机、扫码枪、工控透传模块。
+// 经典蓝牙 RFCOMM / SPP 串口流扁平客户端（Linux 内核 AF_BLUETOOTH 原生直连，内置零虚接口内存环回仿真）。
 [ThreadSafe]
 public class RfcommClient : IDisposable {
     public const string SppServiceUuid = "00001101-0000-1000-8000-00805f9b34fb";
 
-    private readonly IRfcommTransport transport;
+    private object sync = new object();
+    private readonly bool simulated;
+    private readonly bool simLoopback;
     private AtomicInt disposed = new AtomicInt(0);
 
-    public RfcommClient(IRfcommTransport transport = null) {
-        this.transport = transport != null ? transport : new PlatformRfcommTransport();
+    // 离线仿真缓冲
+    private bool simConnected = false;
+    private string simAddress = "";
+    private int simChannel = 0;
+    private List<byte> simRxBuf;
+    private int simRxHead = 0;
+    private List<byte> simTxLog;
+
+#if LINUX && !ANDROID && !OHOS
+    private int sockFd = -1;
+    private static bool libLoaded = false;
+    private static nint fnSocket = (nint)0;
+    private static nint fnConnect = (nint)0;
+    private static nint fnRead = (nint)0;
+    private static nint fnWrite = (nint)0;
+    private static nint fnClose = (nint)0;
+
+    private static bool EnsureLinuxSocket() {
+        if (RfcommClient.libLoaded) { return RfcommClient.fnSocket != (nint)0; }
+        RfcommClient.libLoaded = true;
+        nint libc = Interop.Load("libc.so.6");
+        if (libc != (nint)0) {
+            RfcommClient.fnSocket = Interop.Symbol(libc, "socket");
+            RfcommClient.fnConnect = Interop.Symbol(libc, "connect");
+            RfcommClient.fnRead = Interop.Symbol(libc, "read");
+            RfcommClient.fnWrite = Interop.Symbol(libc, "write");
+            RfcommClient.fnClose = Interop.Symbol(libc, "close");
+        }
+        return RfcommClient.fnSocket != (nint)0;
+    }
+
+    private static bool ParseBdAddr(string mac, nint dst6) {
+        if (mac == null || mac.Length != 17) { return false; }
+        for (int i = 0; i < 6; i = i + 1) {
+            int hi = RfcommClient.HexVal(mac[i * 3] & 255);
+            int lo = RfcommClient.HexVal(mac[i * 3 + 1] & 255);
+            if (hi < 0 || lo < 0) { return false; }
+            Marshal.WriteByte(dst6, 5 - i, (byte)((hi << 4) | lo));
+        }
+        return true;
+    }
+
+    private static int HexVal(int c) {
+        if (c >= 48 && c <= 57) { return c - 48; }
+        if (c >= 65 && c <= 70) { return c - 55; }
+        if (c >= 97 && c <= 102) { return c - 87; }
+        return -1;
+    }
+#endif
+
+    public RfcommClient() {
+        this.simulated = false;
+        this.simLoopback = false;
+    }
+
+    private RfcommClient(bool simulated, bool loopback) {
+        this.simulated = simulated;
+        this.simLoopback = loopback;
+        if (simulated) {
+            this.simRxBuf = new List<byte>();
+            this.simTxLog = new List<byte>();
+        }
+    }
+
+    public static RfcommClient CreateSimulated(bool loopback = true) {
+        return new RfcommClient(true, loopback);
     }
 
     public bool IsConnected {
-        get { return this.disposed.Load() == 0 && this.transport.IsConnected(); }
+        get {
+            if (this.disposed.Load() != 0) { return false; }
+            if (this.simulated) {
+                lock (this.sync) { return this.simConnected; }
+            }
+#if LINUX && !ANDROID && !OHOS
+            lock (this.sync) { return this.sockFd >= 0; }
+#else
+            return false;
+#endif
+        }
     }
 
     public string TransportName {
-        get { return this.transport.TransportName(); }
+        get {
+            if (this.simulated) { return "Mock.RFCOMM"; }
+#if LINUX && !ANDROID && !OHOS
+            return "Linux.RFCOMM";
+#else
+            return "Unsupported";
+#endif
+        }
+    }
+
+    public string ConnectedAddress {
+        get {
+            lock (this.sync) { return this.simAddress; }
+        }
+    }
+
+    public int ConnectedChannel {
+        get {
+            lock (this.sync) { return this.simChannel; }
+        }
+    }
+
+    public void FeedSimulatedRx(byte[] data) {
+        if (!this.simulated || data == null) { return; }
+        lock (this.sync) {
+            for (int i = 0; i < data.Length; i = i + 1) {
+                this.simRxBuf.Add(data[i]);
+            }
+        }
+    }
+
+    public byte[] SimulatedWrittenBytes() {
+        if (!this.simulated) { return new byte[0]; }
+        lock (this.sync) {
+            byte[] res = new byte[this.simTxLog.Count];
+            for (int i = 0; i < this.simTxLog.Count; i = i + 1) {
+                res[i] = this.simTxLog[i];
+            }
+            return res;
+        }
     }
 
     public bool Connect(string address, int channel = 1, int timeoutMs = 10000) {
         if (this.disposed.Load() != 0) {
             throw new BluetoothException(BluetoothError.Disconnected, "RfcommClient has been disposed.");
         }
-        return this.transport.Connect(BluetoothAddress.Parse(address), channel, timeoutMs);
+        BluetoothAddress parsed = BluetoothAddress.Parse(address);
+        if (parsed == null || parsed.Value.Length == 0 || channel < 1 || channel > 30) {
+            throw new BluetoothException(BluetoothError.InvalidArgument, "Invalid RFCOMM address or channel (1..30).");
+        }
+        if (this.simulated) {
+            lock (this.sync) {
+                this.simConnected = true;
+                this.simAddress = parsed.Value;
+                this.simChannel = channel;
+                return true;
+            }
+        }
+#if LINUX && !ANDROID && !OHOS
+        lock (this.sync) {
+            if (!RfcommClient.EnsureLinuxSocket()) {
+                throw new BluetoothException(BluetoothError.Unsupported, "Failed to load libc socket symbols.");
+            }
+            int fd = NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnSocket, 31, 1, 3);
+            if (fd < 0) {
+                throw new BluetoothException(BluetoothError.ConnectionFailed, "AF_BLUETOOTH socket creation failed.");
+            }
+            nint sa = NativeMemory.Alloc(16);
+            if (sa == (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnClose, fd);
+                throw new BluetoothException(BluetoothError.IoError, "Out of native memory.");
+            }
+            try {
+                NativeMemory.Fill(sa, 0, 16);
+                Marshal.WriteByte(sa, 0, 31);
+                Marshal.WriteByte(sa, 1, 0);
+                if (!RfcommClient.ParseBdAddr(parsed.Value, sa + (nint)2)) {
+                    NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnClose, fd);
+                    throw new BluetoothException(BluetoothError.InvalidArgument, "Invalid MAC address: " + parsed.Value);
+                }
+                Marshal.WriteByte(sa, 8, (byte)channel);
+                int rc = NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnConnect, fd, sa, 10);
+                if (rc != 0) {
+                    NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnClose, fd);
+                    throw new BluetoothException(BluetoothError.ConnectionFailed, "RFCOMM connect failed.");
+                }
+                this.sockFd = fd;
+                this.simAddress = parsed.Value;
+                this.simChannel = channel;
+                return true;
+            } finally {
+                NativeMemory.Free(sa);
+            }
+        }
+#else
+        throw new BluetoothException(BluetoothError.Unsupported, "Native RFCOMM transport is not active on this platform.");
+#endif
     }
 
     public async bool ConnectAsync(string address, int channel = 1, int timeoutMs = 10000) {
@@ -37,10 +204,37 @@ public class RfcommClient : IDisposable {
     }
 
     public int Write(byte[] data, int offset = 0, int count = -1) {
-        this.EnsureConnected();
+        if (this.disposed.Load() != 0) {
+            throw new BluetoothException(BluetoothError.Disconnected, "RFCOMM client is not connected.");
+        }
         if (data == null || data.Length == 0) { return 0; }
         int len = count < 0 ? (data.Length - offset) : count;
-        return this.transport.Write(data, offset, len);
+        if (len <= 0 || offset < 0 || offset + len > data.Length) { return 0; }
+        if (this.simulated) {
+            lock (this.sync) {
+                if (!this.simConnected) {
+                    throw new BluetoothException(BluetoothError.Disconnected, "RFCOMM client is not connected.");
+                }
+                for (int i = 0; i < len; i = i + 1) {
+                    byte b = data[offset + i];
+                    this.simTxLog.Add(b);
+                    if (this.simLoopback) { this.simRxBuf.Add(b); }
+                }
+                return len;
+            }
+        }
+#if LINUX && !ANDROID && !OHOS
+        lock (this.sync) {
+            if (this.sockFd < 0) {
+                throw new BluetoothException(BluetoothError.Disconnected, "RFCOMM client is not connected.");
+            }
+            long n = NativeMemory.InvokeWithCC<long>("c", RfcommClient.fnWrite, this.sockFd, (nint)data + (nint)offset, (long)len);
+            if (n < 0L) { throw new BluetoothException(BluetoothError.IoError, "RFCOMM write failed."); }
+            return (int)n;
+        }
+#else
+        throw new BluetoothException(BluetoothError.Disconnected, "RFCOMM client is not connected.");
+#endif
     }
 
     public int WriteText(string text) {
@@ -50,10 +244,42 @@ public class RfcommClient : IDisposable {
     }
 
     public int Read(byte[] buffer, int offset = 0, int count = -1, int timeoutMs = 5000) {
-        this.EnsureConnected();
+        if (this.disposed.Load() != 0) {
+            throw new BluetoothException(BluetoothError.Disconnected, "RFCOMM client is not connected.");
+        }
         if (buffer == null || buffer.Length == 0) { return 0; }
         int len = count < 0 ? (buffer.Length - offset) : count;
-        return this.transport.Read(buffer, offset, len, timeoutMs);
+        if (len <= 0 || offset < 0 || offset + len > buffer.Length) { return 0; }
+        if (this.simulated) {
+            lock (this.sync) {
+                if (!this.simConnected) {
+                    throw new BluetoothException(BluetoothError.Disconnected, "RFCOMM client is not connected.");
+                }
+                int got = 0;
+                while (got < len && this.simRxHead < this.simRxBuf.Count) {
+                    buffer[offset + got] = this.simRxBuf[this.simRxHead];
+                    this.simRxHead = this.simRxHead + 1;
+                    got = got + 1;
+                }
+                if (this.simRxHead >= this.simRxBuf.Count && this.simRxBuf.Count > 0) {
+                    this.simRxBuf.Clear();
+                    this.simRxHead = 0;
+                }
+                return got;
+            }
+        }
+#if LINUX && !ANDROID && !OHOS
+        lock (this.sync) {
+            if (this.sockFd < 0) {
+                throw new BluetoothException(BluetoothError.Disconnected, "RFCOMM client is not connected.");
+            }
+            long n = NativeMemory.InvokeWithCC<long>("c", RfcommClient.fnRead, this.sockFd, (nint)buffer + (nint)offset, (long)len);
+            if (n < 0L) { throw new BluetoothException(BluetoothError.IoError, "RFCOMM read failed."); }
+            return (int)n;
+        }
+#else
+        throw new BluetoothException(BluetoothError.Disconnected, "RFCOMM client is not connected.");
+#endif
     }
 
     public byte[] ReadBytes(int maxBytes = 1024, int timeoutMs = 5000) {
@@ -69,18 +295,27 @@ public class RfcommClient : IDisposable {
 
     public void Disconnect() {
         if (this.disposed.Load() == 0) {
-            this.transport.Disconnect();
+            this.DisconnectCore();
         }
     }
 
     public void Dispose() {
         if (this.disposed.Exchange(1) != 0) { return; }
-        this.transport.Disconnect();
+        this.DisconnectCore();
     }
 
-    private void EnsureConnected() {
-        if (this.disposed.Load() != 0 || !this.transport.IsConnected()) {
-            throw new BluetoothException(BluetoothError.Disconnected, "RFCOMM client is not connected.");
+    private void DisconnectCore() {
+        lock (this.sync) {
+            if (this.simulated) {
+                this.simConnected = false;
+                return;
+            }
+#if LINUX && !ANDROID && !OHOS
+            if (this.sockFd >= 0 && RfcommClient.fnClose != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnClose, this.sockFd);
+                this.sockFd = -1;
+            }
+#endif
         }
     }
 }

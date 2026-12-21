@@ -5,7 +5,6 @@ using Zan.Bluetooth;
 using Zan.Bluetooth.Ble;
 using Zan.Bluetooth.Ble.Peripheral;
 using Zan.Bluetooth.Classic;
-using Zan.Bluetooth.Testing;
 
 public class Program {
     public static int Main() {
@@ -25,11 +24,6 @@ public class Program {
         Console.WriteLine("addr=" + mac1.Value + "|" + (mac1.EqualsAddress(mac2) ? "1" : "0") + "|" + (mac1.IsMacAddress ? "1" : "0") + "|" + (appleId.IsMacAddress ? "1" : "0"));
 
         // 3. BleAdvertisement LTV 广播包字节流解析
-        // [02 01 06] Flags=0x06
-        // [03 03 0F 18] 16-bit Service UUID 0x180F (Battery)
-        // [07 09 'Z' 'a' 'n' 'B' 'L' 'E'] Complete Local Name "ZanBLE"
-        // [02 0A F8] TxPower = -8 dBm
-        // [05 FF 4C 00 02 15] ManufacturerData company=0x004C payload=[0x02, 0x15]
         byte[] rawAdv = new byte[24];
         rawAdv[0] = 2; rawAdv[1] = 0x01; rawAdv[2] = 0x06;
         rawAdv[3] = 3; rawAdv[4] = 0x03; rawAdv[5] = 0x0F; rawAdv[6] = 0x18;
@@ -41,9 +35,8 @@ public class Program {
         byte[] mfg = adv.ManufacturerData.ContainsKey(0x004C) ? adv.ManufacturerData[0x004C] : new byte[0];
         Console.WriteLine("adv=" + adv.LocalName + "|" + adv.Flags.ToString() + "|" + adv.TxPowerLevel.ToString() + "|" + (adv.HasServiceUuid("180f") ? "1" : "0") + "|" + mfg.Length.ToString());
 
-        // 4. MockBluetoothBackend 全链路测试
-        MockBluetoothBackend mock = new MockBluetoothBackend();
-        mock.SetAdapterName("ZanTestAdapter");
+        // 4. 零虚接口虚拟 BLE 外设总线全链路测试
+        BluetoothAdapter sim = BluetoothAdapter.CreateSimulated("ZanTestAdapter");
 
         VirtualBleDevice dev1 = new VirtualBleDevice("dev-01", "ZanSensor-A", -48, "11:22:33:44:55:66");
         dev1.Mtu = 185;
@@ -69,10 +62,10 @@ public class Program {
         dev1.AddService(uartSvc);
 
         VirtualBleDevice dev2 = new VirtualBleDevice("dev-02", "OtherLamp", -90, "22:33:44:55:66:77");
-        mock.AddDevice(dev1);
-        mock.AddDevice(dev2);
+        sim.AddDevice(dev1);
+        sim.AddDevice(dev2);
 
-        BluetoothBackendRegistry.Register(mock);
+        BluetoothAdapter.UseDefault(sim);
         BluetoothAdapter adapter = BluetoothAdapter.Default();
         Console.WriteLine("adapter=" + adapter.BackendName() + "|" + adapter.Name() + "|" + (adapter.IsPoweredOn() ? "1" : "0"));
 
@@ -112,12 +105,12 @@ public class Program {
         });
         byte[] batNew = new byte[1];
         batNew[0] = 64;
-        bool pushed = mock.PushNotification("dev-01", BluetoothUuid.BatteryService, BluetoothUuid.BatteryLevelCharacteristic, batNew);
+        bool pushed = sim.PushNotification("dev-01", BluetoothUuid.BatteryService, BluetoothUuid.BatteryLevelCharacteristic, batNew);
         bool unsubOk = client.Unsubscribe(BluetoothUuid.BatteryService, BluetoothUuid.BatteryLevelCharacteristic);
         Console.WriteLine("notify=" + (subOk ? "1" : "0") + "|" + (pushed ? "1" : "0") + "|" + notifyVal.ToString() + "|" + (unsubOk ? "1" : "0"));
 
         // 6. 模拟断连与异常校验
-        mock.SimulateDisconnect("dev-01");
+        sim.SimulateDisconnect("dev-01");
         int errCode = 0;
         try {
             client.Read(BluetoothUuid.BatteryService, BluetoothUuid.BatteryLevelCharacteristic);
@@ -128,8 +121,7 @@ public class Program {
         Console.WriteLine("disc=" + discEvents.ToString() + "|" + (client.IsConnected ? "1" : "0") + "|" + errCode.ToString());
 
         // 7. 经典蓝牙 RFCOMM / SPP 串口流测试
-        MockRfcommTransport mockRfcomm = new MockRfcommTransport(true);
-        RfcommClient rfcomm = new RfcommClient(mockRfcomm);
+        RfcommClient rfcomm = RfcommClient.CreateSimulated(true);
         bool rfConn = rfcomm.Connect("AA:BB:CC:DD:EE:FF", 1, 2000);
         int rfWrote = rfcomm.WriteText("HELLO-SPP");
         byte[] rfRead = rfcomm.ReadBytes(64, 1000);
@@ -172,8 +164,8 @@ public class Program {
         int notifiedCount = gattServer.NotifySubscribers(BluetoothUuid.BatteryService, BluetoothUuid.BatteryLevelCharacteristic, srvPush);
         Console.WriteLine("gatt_srv=" + gattServer.ServiceCount().ToString() + "|" + serverWriteLen.ToString() + "|" + (srvRead[0] & 255).ToString() + "|" + notifiedCount.ToString() + "|" + serverNotifyVal.ToString());
 
-        // 9. 清除注入并探测平台原生后端名
-        BluetoothBackendRegistry.Clear();
+        // 9. 重置默认适配器并探测平台原生后端名
+        BluetoothAdapter.ResetDefault();
         string nativeName = BluetoothAdapter.Default().BackendName();
         Console.WriteLine("native_ok=" + (nativeName.Length > 0 ? "1" : "0"));
         return 0;

@@ -1,11 +1,10 @@
 using System;
 using System.Collections.Generic;
 using Zan.Bluetooth;
-using Zan.Bluetooth.Ble;
 
-namespace Zan.Bluetooth.Testing;
+namespace Zan.Bluetooth.Ble;
 
-// 内存虚拟 BLE 特征值，用于无硬件单元测试与离线调试。
+// 内存虚拟 BLE 特征值，用于离线外设调试与无硬件仿真。
 public class VirtualBleCharacteristic {
     public string Uuid = "";
     public int Properties = 0;

@@ -1,8 +1,7 @@
 using System.Collections.Generic;
 using Zan.Bluetooth;
-using Zan.Bluetooth.Ble;
 
-namespace Zan.Bluetooth.Testing;
+namespace Zan.Bluetooth.Ble;
 
 // 内存虚拟 BLE 外设，支持自定义广播载荷、MTU、RSSI 与 GATT 服务表。
 public class VirtualBleDevice {
