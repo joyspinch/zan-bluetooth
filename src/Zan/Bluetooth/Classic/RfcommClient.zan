@@ -163,6 +163,12 @@ public class RfcommClient : IDisposable {
             if (!RfcommClient.EnsureLinuxSocket()) {
                 throw new BluetoothException(BluetoothError.Unsupported, "Failed to load libc socket symbols.");
             }
+            if (this.sockFd >= 0) {
+                if (RfcommClient.fnClose != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnClose, this.sockFd);
+                }
+                this.sockFd = -1;
+            }
             int fd = NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnSocket, 31, 1, 3);
             if (fd < 0) {
                 throw new BluetoothException(BluetoothError.ConnectionFailed, "AF_BLUETOOTH socket creation failed.");
