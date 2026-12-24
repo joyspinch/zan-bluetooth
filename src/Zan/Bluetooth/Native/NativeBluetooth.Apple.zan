@@ -349,8 +349,7 @@ internal static partial class NativeBluetooth {
         Action<string> cb = null;
         lock (NativeBluetooth.cbSync) {
             NativeBluetooth.connectedSet.Remove(id);
-            if (NativeBluetooth.disconnectCallbacks.ContainsKey(id)) {
-                cb = NativeBluetooth.disconnectCallbacks[id];
+            if (NativeBluetooth.disconnectCallbacks.TryGetValue(id, out cb)) {
                 NativeBluetooth.disconnectCallbacks.Remove(id);
             }
         }
@@ -418,8 +417,8 @@ internal static partial class NativeBluetooth {
                 NativeBluetooth.readValue = val;
                 NativeBluetooth.readDone = true;
             }
-            if (error == (nint)0 && NativeBluetooth.notifyCallbacks.ContainsKey(key)) {
-                subCb = NativeBluetooth.notifyCallbacks[key];
+            if (error == (nint)0) {
+                NativeBluetooth.notifyCallbacks.TryGetValue(key, out subCb);
             }
         }
         if (subCb != null) {
@@ -524,8 +523,9 @@ internal static partial class NativeBluetooth {
 
     private static nint LookupPeripheral(string deviceId) {
         lock (NativeBluetooth.cbSync) {
-            if (NativeBluetooth.peripherals.ContainsKey(deviceId)) {
-                return NativeBluetooth.peripherals[deviceId];
+            nint p = (nint)0;
+            if (NativeBluetooth.peripherals.TryGetValue(deviceId, out p)) {
+                return p;
             }
         }
         return (nint)0;

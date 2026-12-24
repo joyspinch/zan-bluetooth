@@ -35,8 +35,8 @@ public class BleGattServer {
     public byte[] HandleRead(string serviceUuid, string charUuid) {
         string key = BleGattServer.Key(serviceUuid, charUuid);
         lock (this.sync) {
-            if (!this.values.ContainsKey(key)) { return new byte[0]; }
-            byte[] src = this.values[key];
+            byte[] src = null;
+            if (!this.values.TryGetValue(key, out src)) { return new byte[0]; }
             byte[] copy = new byte[src.Length];
             if (src.Length > 0) { NativeMemory.Copy((nint)copy, (nint)src, src.Length); }
             return copy;
