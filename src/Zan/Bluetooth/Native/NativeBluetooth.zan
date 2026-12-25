@@ -166,7 +166,8 @@ internal static partial class NativeBluetooth {
                 string s = File.ReadAllText("/sys/class/bluetooth/hci0/rfkill0/state").Trim();
                 if (s == "0") { return BluetoothAdapterState.PoweredOff; }
             }
-        } catch (Exception _ex) {
+        } catch (Exception catchEx) {
+            Console.ErrorWriteLine("[NativeBluetooth] " + catchEx.Message);
         }
         return NativeBluetooth.EnsureLinuxLoaded() ? BluetoothAdapterState.PoweredOn : BluetoothAdapterState.Unknown;
 #else
