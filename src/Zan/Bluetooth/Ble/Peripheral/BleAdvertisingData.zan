@@ -62,9 +62,9 @@ public class BleAdvertisingData {
         // 0x03 Complete List of 16-bit Service Class UUIDs
         List<int> uuids16 = new List<int>();
         for (int i = 0; i < this.ServiceUuids.Count; i = i + 1) {
-            BluetoothUuid u = BluetoothUuid.TryParse(this.ServiceUuids[i]);
+            BluetoothUuid? u = BluetoothUuid.TryParse(this.ServiceUuids[i]);
             if (u != null && u.IsStandardSig && u.Value.StartsWith("0000")) {
-                string s4 = u.ShortString();
+                string? s4 = u.ShortString();
                 int v = BleAdvertisingData.ParseHex16(s4);
                 if (v >= 0) { uuids16.Add(v); }
             }
@@ -113,7 +113,7 @@ public class BleAdvertisingData {
         return result;
     }
 
-    private static int ParseHex16(string s) {
+    private static int ParseHex16(string? s) {
         if (s == null || s.Length != 4) { return -1; }
         int val = 0;
         for (int i = 0; i < 4; i = i + 1) {

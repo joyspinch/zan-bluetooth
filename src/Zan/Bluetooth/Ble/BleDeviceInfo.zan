@@ -6,7 +6,7 @@ namespace Zan.Bluetooth.Ble;
 // BLE 扫描发现的外设信息快照。
 public class BleDeviceInfo {
     public string Id = "";
-    public BluetoothAddress Address;
+    public BluetoothAddress? Address;
     public string Name = "";
     public int Rssi = -127;
     public bool Connectable = true;
