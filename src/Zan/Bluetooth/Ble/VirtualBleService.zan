@@ -10,7 +10,7 @@ public class VirtualBleService {
     public List<VirtualBleCharacteristic> Characteristics = new List<VirtualBleCharacteristic>();
 
     public VirtualBleService(string uuid, bool isPrimary = true) {
-        this.Uuid = BluetoothUuid.Parse(uuid).Value;
+        this.Uuid = BluetoothUuid.Parse(uuid)!.Value;
         this.IsPrimary = isPrimary;
     }
 
@@ -21,7 +21,7 @@ public class VirtualBleService {
         return this;
     }
 
-    public VirtualBleCharacteristic FindCharacteristic(string uuid) {
+    public VirtualBleCharacteristic? FindCharacteristic(string uuid) {
         string norm = BluetoothUuid.Normalize(uuid);
         for (int i = 0; i < this.Characteristics.Count; i = i + 1) {
             if (this.Characteristics[i].Uuid == norm) {

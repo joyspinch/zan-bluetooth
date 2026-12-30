@@ -37,7 +37,7 @@ public class BluetoothUuid {
     }
 
     // 标准 16-bit SIG UUID 返回 4 位小写十六进制（如 "180f"），否则返回完整 128-bit 串。
-    public string ShortString() {
+    public string? ShortString() {
         if (this.IsStandardSig && this.canonical.StartsWith("0000")) {
             return this.canonical.Substring(4, 4);
         }
@@ -50,7 +50,7 @@ public class BluetoothUuid {
     }
 
     public bool EqualsString(string raw) {
-        BluetoothUuid parsed = BluetoothUuid.TryParse(raw);
+        BluetoothUuid? parsed = BluetoothUuid.TryParse(raw);
         if (parsed == null) { return false; }
         return this.canonical == parsed.canonical;
     }
@@ -59,14 +59,14 @@ public class BluetoothUuid {
         return this.canonical;
     }
 
-    public static BluetoothUuid FromShort16(int shortId) {
+    public static BluetoothUuid? FromShort16(int shortId) {
         if (shortId < 0 || shortId > 0xFFFF) {
             throw new BluetoothException(BluetoothError.InvalidArgument, "16-bit UUID out of range.");
         }
         return new BluetoothUuid("0000" + BluetoothUuid.Hex4(shortId) + BluetoothUuid.BaseUuidSuffix);
     }
 
-    public static BluetoothUuid FromShort32(long shortId) {
+    public static BluetoothUuid? FromShort32(long shortId) {
         if (shortId < 0L || shortId > 0xFFFFFFFFL) {
             throw new BluetoothException(BluetoothError.InvalidArgument, "32-bit UUID out of range.");
         }
@@ -75,15 +75,15 @@ public class BluetoothUuid {
         return new BluetoothUuid(BluetoothUuid.Hex4(hi) + BluetoothUuid.Hex4(lo) + BluetoothUuid.BaseUuidSuffix);
     }
 
-    public static BluetoothUuid Parse(string raw) {
-        BluetoothUuid u = BluetoothUuid.TryParse(raw);
+    public static BluetoothUuid? Parse(string raw) {
+        BluetoothUuid? u = BluetoothUuid.TryParse(raw);
         if (u == null) {
             throw new BluetoothException(BluetoothError.InvalidArgument, "Invalid Bluetooth UUID: " + (raw != null ? raw : ""));
         }
         return u;
     }
 
-    public static BluetoothUuid TryParse(string raw) {
+    public static BluetoothUuid? TryParse(string raw) {
         if (raw == null) { return null; }
         string s = raw.Trim();
         if (s.Length == 0) { return null; }
@@ -91,17 +91,17 @@ public class BluetoothUuid {
             s = s.Substring(2);
         }
         if (s.Length == 4) {
-            string hex = BluetoothUuid.NormalizeHex(s);
+            string? hex = BluetoothUuid.NormalizeHex(s);
             if (hex == null) { return null; }
             return new BluetoothUuid("0000" + hex + BluetoothUuid.BaseUuidSuffix);
         }
         if (s.Length == 8) {
-            string hex = BluetoothUuid.NormalizeHex(s);
+            string? hex = BluetoothUuid.NormalizeHex(s);
             if (hex == null) { return null; }
             return new BluetoothUuid(hex + BluetoothUuid.BaseUuidSuffix);
         }
         if (s.Length == 32) {
-            string hex = BluetoothUuid.NormalizeHex(s);
+            string? hex = BluetoothUuid.NormalizeHex(s);
             if (hex == null) { return null; }
             return new BluetoothUuid(
                 hex.Substring(0, 8) + "-" +
@@ -114,11 +114,11 @@ public class BluetoothUuid {
             if ((s[8] & 255) != 45 || (s[13] & 255) != 45 || (s[18] & 255) != 45 || (s[23] & 255) != 45) {
                 return null;
             }
-            string p0 = BluetoothUuid.NormalizeHex(s.Substring(0, 8));
-            string p1 = BluetoothUuid.NormalizeHex(s.Substring(9, 4));
-            string p2 = BluetoothUuid.NormalizeHex(s.Substring(14, 4));
-            string p3 = BluetoothUuid.NormalizeHex(s.Substring(19, 4));
-            string p4 = BluetoothUuid.NormalizeHex(s.Substring(24, 12));
+            string? p0 = BluetoothUuid.NormalizeHex(s.Substring(0, 8));
+            string? p1 = BluetoothUuid.NormalizeHex(s.Substring(9, 4));
+            string? p2 = BluetoothUuid.NormalizeHex(s.Substring(14, 4));
+            string? p3 = BluetoothUuid.NormalizeHex(s.Substring(19, 4));
+            string? p4 = BluetoothUuid.NormalizeHex(s.Substring(24, 12));
             if (p0 == null || p1 == null || p2 == null || p3 == null || p4 == null) {
                 return null;
             }
@@ -128,12 +128,12 @@ public class BluetoothUuid {
     }
 
     public static string Normalize(string raw) {
-        BluetoothUuid u = BluetoothUuid.TryParse(raw);
+        BluetoothUuid? u = BluetoothUuid.TryParse(raw);
         return u != null ? u.Value : "";
     }
 
     // 从 BLE 广播数据中的小端 16 字节解析 128-bit UUID（AD Type 0x06 / 0x07）。
-    public static BluetoothUuid FromLittleEndianBytes(byte[] data, int offset) {
+    public static BluetoothUuid? FromLittleEndianBytes(byte[] data, int offset) {
         if (data == null || offset < 0 || offset + 16 > data.Length) { return null; }
         byte[] outChars = new byte[36];
         int pos = 0;
@@ -150,7 +150,7 @@ public class BluetoothUuid {
         return new BluetoothUuid(Encoding.UTF8.GetString(outChars));
     }
 
-    private static string NormalizeHex(string s) {
+    private static string? NormalizeHex(string s) {
         int n = s.Length;
         byte[] buf = new byte[n];
         for (int i = 0; i < n; i = i + 1) {

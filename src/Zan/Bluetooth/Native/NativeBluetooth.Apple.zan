@@ -1,8 +1,6 @@
 #if APPLE
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Threading;
 using Zan.Bluetooth;
 using Zan.Bluetooth.Ble;
@@ -36,7 +34,7 @@ internal static partial class NativeBluetooth {
     private static int cbState = 0;
     private static bool stateReady = false;
     private static bool cbScanning = false;
-    private static Action<BleDeviceInfo> scanCallback;
+    private static Action<BleDeviceInfo>? scanCallback;
 
     private static Dict<string, nint> peripherals = new Dict<string, nint>();
     private static Dict<string, bool> connectedSet = new Dict<string, bool>();
@@ -306,7 +304,7 @@ internal static partial class NativeBluetooth {
             }
         }
 
-        Action<BleDeviceInfo> cb = null;
+        Action<BleDeviceInfo>? cb = null;
         lock (NativeBluetooth.cbSync) {
             if (!NativeBluetooth.peripherals.ContainsKey(id)) {
                 NativeBluetooth.Msg0(peripheral, "retain");
@@ -346,7 +344,7 @@ internal static partial class NativeBluetooth {
     [UnmanagedCallersOnly]
     private static void OnDisconnectPeripheral(nint self, nint cmd, nint central, nint peripheral, nint error) {
         string id = NativeBluetooth.PeripheralId(peripheral);
-        Action<string> cb = null;
+        Action<string> cb;
         lock (NativeBluetooth.cbSync) {
             NativeBluetooth.connectedSet.Remove(id);
             if (NativeBluetooth.disconnectCallbacks.TryGetValue(id, out cb)) {
@@ -410,7 +408,7 @@ internal static partial class NativeBluetooth {
         byte[] val = error == (nint)0 ? NativeBluetooth.ReadNsData(NativeBluetooth.Msg0(characteristic, "value")) : new byte[0];
         string key = id + "|" + sUuid + "|" + cUuid;
 
-        Action<BleNotificationEvent> subCb = null;
+        Action<BleNotificationEvent>? subCb = null;
         lock (NativeBluetooth.cbSync) {
             if (!NativeBluetooth.readDone && NativeBluetooth.readKey == key) {
                 NativeBluetooth.readOk = (error == (nint)0);
@@ -418,7 +416,8 @@ internal static partial class NativeBluetooth {
                 NativeBluetooth.readDone = true;
             }
             if (error == (nint)0) {
-                NativeBluetooth.notifyCallbacks.TryGetValue(key, out subCb);
+                Action<BleNotificationEvent> subCbTmp;
+                if (NativeBluetooth.notifyCallbacks.TryGetValue(key, out subCbTmp)) { subCb = subCbTmp; }
             }
         }
         if (subCb != null) {

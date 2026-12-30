@@ -39,7 +39,7 @@ public class BleAdvertisement {
             } else if ((adType == 0x02 || adType == 0x03) && dataLen >= 2) {
                 for (int off = 0; off + 2 <= dataLen; off = off + 2) {
                     int u16 = (raw[dataStart + off] & 255) | ((raw[dataStart + off + 1] & 255) << 8);
-                    adv.AddServiceUuid(BluetoothUuid.FromShort16(u16).Value);
+                    adv.AddServiceUuid(BluetoothUuid.FromShort16(u16)!.Value);
                 }
             } else if ((adType == 0x04 || adType == 0x05) && dataLen >= 4) {
                 for (int off = 0; off + 4 <= dataLen; off = off + 4) {
@@ -47,11 +47,11 @@ public class BleAdvertisement {
                         | ((long)(raw[dataStart + off + 1] & 255) << 8)
                         | ((long)(raw[dataStart + off + 2] & 255) << 16)
                         | ((long)(raw[dataStart + off + 3] & 255) << 24);
-                    adv.AddServiceUuid(BluetoothUuid.FromShort32(u32).Value);
+                    adv.AddServiceUuid(BluetoothUuid.FromShort32(u32)!.Value);
                 }
             } else if ((adType == 0x06 || adType == 0x07) && dataLen >= 16) {
                 for (int off = 0; off + 16 <= dataLen; off = off + 16) {
-                    BluetoothUuid u128 = BluetoothUuid.FromLittleEndianBytes(raw, dataStart + off);
+                    BluetoothUuid? u128 = BluetoothUuid.FromLittleEndianBytes(raw, dataStart + off);
                     if (u128 != null) { adv.AddServiceUuid(u128.Value); }
                 }
             } else if ((adType == 0x08 || adType == 0x09) && dataLen > 0) {
@@ -67,7 +67,7 @@ public class BleAdvertisement {
                 adv.HasTxPower = true;
             } else if (adType == 0x16 && dataLen >= 2) {
                 int u16 = (raw[dataStart] & 255) | ((raw[dataStart + 1] & 255) << 8);
-                string key = BluetoothUuid.FromShort16(u16).Value;
+                string key = BluetoothUuid.FromShort16(u16)!.Value;
                 int payloadLen = dataLen - 2;
                 byte[] payload = new byte[payloadLen];
                 if (payloadLen > 0) {

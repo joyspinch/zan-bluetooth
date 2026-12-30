@@ -30,7 +30,7 @@ public class VirtualBleDevice {
         return this;
     }
 
-    public VirtualBleService FindService(string uuid) {
+    public VirtualBleService? FindService(string uuid) {
         string norm = BluetoothUuid.Normalize(uuid);
         for (int i = 0; i < this.Services.Count; i = i + 1) {
             if (this.Services[i].Uuid == norm) {

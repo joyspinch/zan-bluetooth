@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using Zan.Bluetooth;
@@ -21,9 +20,9 @@ public class RfcommClient : IDisposable {
     private bool simConnected = false;
     private string simAddress = "";
     private int simChannel = 0;
-    private List<byte> simRxBuf;
+    private List<byte> simRxBuf = new List<byte>();
     private int simRxHead = 0;
-    private List<byte> simTxLog;
+    private List<byte> simTxLog = new List<byte>();
 
 #if LINUX && !ANDROID && !OHOS
     private int sockFd = -1;
@@ -146,7 +145,7 @@ public class RfcommClient : IDisposable {
         if (this.disposed.Load() != 0) {
             throw new BluetoothException(BluetoothError.Disconnected, "RfcommClient has been disposed.");
         }
-        BluetoothAddress parsed = BluetoothAddress.Parse(address);
+        BluetoothAddress? parsed = BluetoothAddress.Parse(address);
         if (parsed == null || parsed.Value.Length == 0 || channel < 1 || channel > 30) {
             throw new BluetoothException(BluetoothError.InvalidArgument, "Invalid RFCOMM address or channel (1..30).");
         }

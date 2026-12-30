@@ -15,7 +15,7 @@ public class BleServiceInfo {
         this.IsPrimary = isPrimary;
     }
 
-    public BleCharacteristicInfo FindCharacteristic(string charUuid) {
+    public BleCharacteristicInfo? FindCharacteristic(string charUuid) {
         string norm = BluetoothUuid.Normalize(charUuid);
         if (norm.Length == 0) { return null; }
         for (int i = 0; i < this.Characteristics.Count; i = i + 1) {

@@ -28,8 +28,8 @@ public class BleClient : IDisposable {
     private readonly string deviceId;
     private AtomicInt disposed = new AtomicInt(0);
 
-    public Action<string> OnDisconnected;
-    public Action<BleNotificationEvent> OnNotification;
+    public Action<string>? OnDisconnected;
+    public Action<BleNotificationEvent>? OnNotification;
 
     public BleClient(string deviceId, BluetoothAdapter adapter = null) {
         if (deviceId == null || deviceId.Length == 0) {
@@ -64,7 +64,7 @@ public class BleClient : IDisposable {
     public bool Connect(int timeoutMs = 10000) {
         this.EnsureNotDisposed();
         return this.Resolve().ConnectDevice(this.deviceId, timeoutMs > 0 ? timeoutMs : 10000, (string id) => {
-            Action<string> cb = this.OnDisconnected;
+            Action<string>? cb = this.OnDisconnected;
             if (cb != null) { cb(id); }
         });
     }
@@ -98,8 +98,8 @@ public class BleClient : IDisposable {
 
     public byte[] Read(string serviceUuid, string charUuid, int timeoutMs = 5000) {
         this.EnsureConnected();
-        string sUuid = BluetoothUuid.Parse(serviceUuid).Value;
-        string cUuid = BluetoothUuid.Parse(charUuid).Value;
+        string sUuid = BluetoothUuid.Parse(serviceUuid)!.Value;
+        string cUuid = BluetoothUuid.Parse(charUuid)!.Value;
         return this.Resolve().ReadDeviceCharacteristic(this.deviceId, sUuid, cUuid, timeoutMs > 0 ? timeoutMs : 5000);
     }
 
@@ -109,8 +109,8 @@ public class BleClient : IDisposable {
 
     public bool Write(string serviceUuid, string charUuid, byte[] data, int timeoutMs = 5000) {
         this.EnsureConnected();
-        string sUuid = BluetoothUuid.Parse(serviceUuid).Value;
-        string cUuid = BluetoothUuid.Parse(charUuid).Value;
+        string sUuid = BluetoothUuid.Parse(serviceUuid)!.Value;
+        string cUuid = BluetoothUuid.Parse(charUuid)!.Value;
         byte[] payload = data != null ? data : new byte[0];
         return this.Resolve().WriteDeviceCharacteristic(this.deviceId, sUuid, cUuid, payload, true, timeoutMs > 0 ? timeoutMs : 5000);
     }
@@ -122,8 +122,8 @@ public class BleClient : IDisposable {
 
     public bool WriteWithoutResponse(string serviceUuid, string charUuid, byte[] data, int timeoutMs = 5000) {
         this.EnsureConnected();
-        string sUuid = BluetoothUuid.Parse(serviceUuid).Value;
-        string cUuid = BluetoothUuid.Parse(charUuid).Value;
+        string sUuid = BluetoothUuid.Parse(serviceUuid)!.Value;
+        string cUuid = BluetoothUuid.Parse(charUuid)!.Value;
         byte[] payload = data != null ? data : new byte[0];
         return this.Resolve().WriteDeviceCharacteristic(this.deviceId, sUuid, cUuid, payload, false, timeoutMs > 0 ? timeoutMs : 5000);
     }
@@ -135,11 +135,11 @@ public class BleClient : IDisposable {
 
     public bool Subscribe(string serviceUuid, string charUuid, Action<BleNotificationEvent> handler = null, int timeoutMs = 5000) {
         this.EnsureConnected();
-        string sUuid = BluetoothUuid.Parse(serviceUuid).Value;
-        string cUuid = BluetoothUuid.Parse(charUuid).Value;
+        string sUuid = BluetoothUuid.Parse(serviceUuid)!.Value;
+        string cUuid = BluetoothUuid.Parse(charUuid)!.Value;
         return this.Resolve().SubscribeDeviceCharacteristic(this.deviceId, sUuid, cUuid, (BleNotificationEvent ev) => {
             if (handler != null) { handler(ev); }
-            Action<BleNotificationEvent> globalCb = this.OnNotification;
+            Action<BleNotificationEvent>? globalCb = this.OnNotification;
             if (globalCb != null) { globalCb(ev); }
         }, timeoutMs > 0 ? timeoutMs : 5000);
     }
@@ -150,8 +150,8 @@ public class BleClient : IDisposable {
 
     public bool Unsubscribe(string serviceUuid, string charUuid, int timeoutMs = 5000) {
         this.EnsureConnected();
-        string sUuid = BluetoothUuid.Parse(serviceUuid).Value;
-        string cUuid = BluetoothUuid.Parse(charUuid).Value;
+        string sUuid = BluetoothUuid.Parse(serviceUuid)!.Value;
+        string cUuid = BluetoothUuid.Parse(charUuid)!.Value;
         return this.Resolve().UnsubscribeDeviceCharacteristic(this.deviceId, sUuid, cUuid, timeoutMs > 0 ? timeoutMs : 5000);
     }
 

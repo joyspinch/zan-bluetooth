@@ -31,18 +31,18 @@ public class BluetoothAddress {
     }
 
     // 解析 MAC（支持冒号/连字符/纯 12 位十六进制）或平台设备标识串。
-    public static BluetoothAddress Parse(string raw) {
+    public static BluetoothAddress? Parse(string raw) {
         if (raw == null) { return new BluetoothAddress("", false); }
         string s = raw.Trim();
         if (s.Length == 0) { return new BluetoothAddress("", false); }
-        string mac = BluetoothAddress.TryNormalizeMac(s);
+        string? mac = BluetoothAddress.TryNormalizeMac(s);
         if (mac != null) {
             return new BluetoothAddress(mac, true);
         }
         return new BluetoothAddress(s, false);
     }
 
-    public static BluetoothAddress FromUInt64(long addr48) {
+    public static BluetoothAddress? FromUInt64(long addr48) {
         byte[] outChars = new byte[17];
         int pos = 0;
         for (int shift = 40; shift >= 0; shift = shift - 8) {
@@ -58,7 +58,7 @@ public class BluetoothAddress {
         return new BluetoothAddress(Encoding.UTF8.GetString(outChars), true);
     }
 
-    private static string TryNormalizeMac(string s) {
+    private static string? TryNormalizeMac(string s) {
         byte[] hex = new byte[12];
         int count = 0;
         for (int i = 0; i < s.Length; i = i + 1) {

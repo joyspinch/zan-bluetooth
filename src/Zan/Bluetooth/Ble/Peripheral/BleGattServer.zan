@@ -12,7 +12,7 @@ public class BleGattServer {
     private Dict<string, byte[]> values = new Dict<string, byte[]>();
     private Dict<string, Action<BleNotificationEvent>> subscribers = new Dict<string, Action<BleNotificationEvent>>();
 
-    public Action<string, string, byte[]> OnWriteReceived;
+    public Action<string, string, byte[]>? OnWriteReceived;
 
     public void AddService(BleServiceInfo service) {
         if (service == null || service.Uuid.Length == 0) { return; }
@@ -35,7 +35,7 @@ public class BleGattServer {
     public byte[] HandleRead(string serviceUuid, string charUuid) {
         string key = BleGattServer.Key(serviceUuid, charUuid);
         lock (this.sync) {
-            byte[] src = null;
+            byte[] src;
             if (!this.values.TryGetValue(key, out src)) { return new byte[0]; }
             byte[] copy = new byte[src.Length];
             if (src.Length > 0) { NativeMemory.Copy((nint)copy, (nint)src, src.Length); }
@@ -47,7 +47,7 @@ public class BleGattServer {
         string sNorm = BluetoothUuid.Normalize(serviceUuid);
         string cNorm = BluetoothUuid.Normalize(charUuid);
         this.SetValue(sNorm, cNorm, data);
-        Action<string, string, byte[]> cb = this.OnWriteReceived;
+        Action<string, string, byte[]>? cb = this.OnWriteReceived;
         if (cb != null) {
             cb(sNorm, cNorm, data != null ? data : new byte[0]);
         }
