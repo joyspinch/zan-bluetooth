@@ -111,6 +111,8 @@ internal static partial class NativeBluetooth {
         return "Windows.WinRT";
 #elif ANDROID
         return "Android.Jni";
+#elif OHOS
+        return "OHOS.ConnectivityKit";
 #elif LINUX && !ANDROID && !OHOS
         return "Linux.BlueZ";
 #else
@@ -152,7 +154,9 @@ internal static partial class NativeBluetooth {
             NativeMemory.Free(radioHandleBuf);
         }
 #elif ANDROID
-        return BluetoothAdapterState.Unknown;
+        return NativeBluetooth.AndroidAdapterState();
+#elif OHOS
+        return NativeBluetooth.OhosAdapterState();
 #elif LINUX && !ANDROID && !OHOS
         if (!Directory.Exists("/sys/class/bluetooth/hci0")) {
             return BluetoothAdapterState.Unsupported;
@@ -229,6 +233,10 @@ internal static partial class NativeBluetooth {
             NativeMemory.Free(radioHandleBuf);
             NativeMemory.Free(radioInfo);
         }
+#elif ANDROID
+        return NativeBluetooth.AndroidAdapterName();
+#elif OHOS
+        return NativeBluetooth.OhosAdapterName();
 #elif LINUX && !ANDROID && !OHOS
         if (!Directory.Exists("/sys/class/bluetooth/hci0")) { return ""; }
         try {
@@ -249,6 +257,10 @@ internal static partial class NativeBluetooth {
         return NativeBluetooth.AppleStartScan(filter, onDevice);
 #elif WINDOWS
         throw new BluetoothException(BluetoothError.Unsupported, "Windows WinRT BLE scanner requires Windows Runtime activation; use BluetoothAdapter.CreateSimulated in headless tests.");
+#elif ANDROID
+        return NativeBluetooth.AndroidStartScan(filter, onDevice);
+#elif OHOS
+        return NativeBluetooth.OhosStartScan(filter, onDevice);
 #elif LINUX && !ANDROID && !OHOS
         if (NativeBluetooth.AdapterState() != BluetoothAdapterState.PoweredOn) { return false; }
         bool ok = NativeBluetooth.CallBluezAdapterMethod("StartDiscovery");
@@ -262,6 +274,10 @@ internal static partial class NativeBluetooth {
     public static void StopScan() {
 #if APPLE
         NativeBluetooth.AppleStopScan();
+#elif ANDROID
+        NativeBluetooth.AndroidStopScan();
+#elif OHOS
+        NativeBluetooth.OhosStopScan();
 #elif LINUX && !ANDROID && !OHOS
         if (NativeBluetooth.linuxScanning) {
             NativeBluetooth.CallBluezAdapterMethod("StopDiscovery");
@@ -273,6 +289,10 @@ internal static partial class NativeBluetooth {
     public static bool IsScanning() {
 #if APPLE
         return NativeBluetooth.AppleIsScanning();
+#elif ANDROID
+        return NativeBluetooth.AndroidIsScanning();
+#elif OHOS
+        return NativeBluetooth.OhosIsScanning();
 #elif LINUX && !ANDROID && !OHOS
         return NativeBluetooth.linuxScanning;
 #else

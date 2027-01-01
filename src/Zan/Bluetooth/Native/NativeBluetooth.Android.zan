@@ -1,0 +1,226 @@
+#if ANDROID
+using System;
+using System.Collections.Generic;
+using Zan.Bluetooth;
+using Zan.Bluetooth.Ble;
+
+namespace Zan.Bluetooth.Native;
+
+// Android JNI 蓝牙后端：桥接 dev.zan.app.ZanBluetooth 实现适配器状态查询与 BLE 扫描。
+internal static partial class NativeBluetooth {
+    private static bool androidBound = false;
+    private static bool androidScanning = false;
+    private static nint androidJvm = (nint)0;
+    private static nint androidActivity = (nint)0;
+    private static nint androidBtCls = (nint)0;
+    private static nint mBtAvailable = (nint)0;
+    private static nint mBtEnabled = (nint)0;
+    private static nint mBtName = (nint)0;
+    private static nint mBtScan = (nint)0;
+    private static nint androidScratch = (nint)0;
+
+    private static nint BtJniFn(nint env, int idx) {
+        nint vt = Marshal.ReadIntPtr(env, 0);
+        return Marshal.ReadIntPtr(vt, idx * 8);
+    }
+
+    private static void BtJniClearEx(nint env) {
+        if (NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.BtJniFn(env, 15), env) != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", NativeBluetooth.BtJniFn(env, 17), env);
+        }
+    }
+
+    private static nint GetAndroidJniEnv() {
+        if (NativeBluetooth.androidJvm == (nint)0) { return (nint)0; }
+        if (NativeBluetooth.androidScratch == (nint)0) {
+            NativeBluetooth.androidScratch = NativeMemory.Alloc(96);
+        }
+        if (NativeBluetooth.androidScratch == (nint)0) { return (nint)0; }
+        nint vt = Marshal.ReadIntPtr(NativeBluetooth.androidJvm, 0);
+        nint fnGetEnv = Marshal.ReadIntPtr(vt, 48);
+        Marshal.WriteIntPtr(NativeBluetooth.androidScratch, 0, (nint)0);
+        int rc = NativeMemory.InvokeWithCC<int>("c", fnGetEnv, NativeBluetooth.androidJvm, NativeBluetooth.androidScratch, 65542);
+        if (rc == 0) { return Marshal.ReadIntPtr(NativeBluetooth.androidScratch, 0); }
+        if (rc == -2) {
+            nint fnAttach = Marshal.ReadIntPtr(vt, 32);
+            Marshal.WriteIntPtr(NativeBluetooth.androidScratch, 0, (nint)0);
+            if (NativeMemory.InvokeWithCC<int>("c", fnAttach, NativeBluetooth.androidJvm, NativeBluetooth.androidScratch, (nint)0) == 0) {
+                return Marshal.ReadIntPtr(NativeBluetooth.androidScratch, 0);
+            }
+        }
+        return (nint)0;
+    }
+
+    private static bool EnsureAndroidBluetoothLoaded() {
+        if (NativeBluetooth.androidBound) { return NativeBluetooth.androidBtCls != (nint)0; }
+        NativeBluetooth.androidBound = true;
+        nint selfLib = Interop.Load("libmain.so");
+        if (selfLib == (nint)0) { return false; }
+        nint fnCurApp = Interop.Symbol(selfLib, "zan_android_current_app");
+        if (fnCurApp == (nint)0) { return false; }
+        nint app = NativeMemory.InvokeWithCC<nint>("c", fnCurApp);
+        if (app == (nint)0) { return false; }
+        nint act = Marshal.ReadIntPtr(app, 24);
+        if (act == (nint)0) { return false; }
+        NativeBluetooth.androidJvm = Marshal.ReadIntPtr(act, 8);
+        NativeBluetooth.androidActivity = Marshal.ReadIntPtr(act, 24);
+        if (NativeBluetooth.androidJvm == (nint)0 || NativeBluetooth.androidActivity == (nint)0) { return false; }
+
+        nint env = NativeBluetooth.GetAndroidJniEnv();
+        if (env == (nint)0) { return false; }
+        if (NativeMemory.InvokeWithCC<int>("c", NativeBluetooth.BtJniFn(env, 19), env, 24) != 0) { return false; }
+        try {
+            nint actCls = NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.BtJniFn(env, 31), env, NativeBluetooth.androidActivity);
+            if (actCls == (nint)0) { return false; }
+            nint pGetCl = Marshal.StringToHGlobalUtf8("getClassLoader");
+            nint pGetClSig = Marshal.StringToHGlobalUtf8("()Ljava/lang/ClassLoader;");
+            nint mGetCl = NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.BtJniFn(env, 33), env, actCls, pGetCl, pGetClSig);
+            Marshal.FreeHGlobal(pGetCl); Marshal.FreeHGlobal(pGetClSig);
+            NativeBluetooth.BtJniClearEx(env);
+            if (mGetCl == (nint)0) { return false; }
+
+            nint loader = NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.BtJniFn(env, 36), env, NativeBluetooth.androidActivity, mGetCl, NativeBluetooth.androidScratch);
+            NativeBluetooth.BtJniClearEx(env);
+            if (loader == (nint)0) { return false; }
+
+            nint loaderCls = NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.BtJniFn(env, 31), env, loader);
+            nint pLoad = Marshal.StringToHGlobalUtf8("loadClass");
+            nint pLoadSig = Marshal.StringToHGlobalUtf8("(Ljava/lang/String;)Ljava/lang/Class;");
+            nint mLoad = NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.BtJniFn(env, 33), env, loaderCls, pLoad, pLoadSig);
+            Marshal.FreeHGlobal(pLoad); Marshal.FreeHGlobal(pLoadSig);
+            NativeBluetooth.BtJniClearEx(env);
+            if (mLoad == (nint)0) { return false; }
+
+            nint pCls = Marshal.StringToHGlobalUtf8("dev.zan.app.ZanBluetooth");
+            nint jCls = NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.BtJniFn(env, 167), env, pCls);
+            Marshal.FreeHGlobal(pCls);
+            if (jCls == (nint)0) { return false; }
+
+            Marshal.WriteIntPtr(NativeBluetooth.androidScratch, 16, jCls);
+            nint localCls = NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.BtJniFn(env, 36), env, loader, mLoad, NativeBluetooth.androidScratch + (nint)16);
+            NativeBluetooth.BtJniClearEx(env);
+            if (localCls == (nint)0) { return false; }
+
+            NativeBluetooth.mBtAvailable = NativeBluetooth.GetStaticMid(env, localCls, "isAvailable", "(Landroid/app/Activity;)Z");
+            NativeBluetooth.mBtEnabled = NativeBluetooth.GetStaticMid(env, localCls, "isEnabled", "(Landroid/app/Activity;)Z");
+            NativeBluetooth.mBtName = NativeBluetooth.GetStaticMid(env, localCls, "getAdapterName", "(Landroid/app/Activity;)Ljava/lang/String;");
+            NativeBluetooth.mBtScan = NativeBluetooth.GetStaticMid(env, localCls, "scanBle", "(Landroid/app/Activity;I)Ljava/lang/String;");
+            NativeBluetooth.androidBtCls = NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.BtJniFn(env, 21), env, localCls);
+            return NativeBluetooth.androidBtCls != (nint)0;
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.BtJniFn(env, 20), env, (nint)0);
+        }
+    }
+
+    private static nint GetStaticMid(nint env, nint cls, string name, string sig) {
+        nint pN = Marshal.StringToHGlobalUtf8(name);
+        nint pS = Marshal.StringToHGlobalUtf8(sig);
+        nint mid = NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.BtJniFn(env, 113), env, cls, pN, pS);
+        Marshal.FreeHGlobal(pN); Marshal.FreeHGlobal(pS);
+        NativeBluetooth.BtJniClearEx(env);
+        return mid;
+    }
+
+    private static string ReadJString(nint env, nint jstr) {
+        if (env == (nint)0 || jstr == (nint)0) { return ""; }
+        nint utf = NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.BtJniFn(env, 169), env, jstr, (nint)0);
+        if (utf == (nint)0) { return ""; }
+        try {
+            string? s = Marshal.PtrToStringUtf8(utf);
+            return s != null ? s : "";
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", NativeBluetooth.BtJniFn(env, 170), env, jstr, utf);
+        }
+    }
+
+    internal static BluetoothAdapterState AndroidAdapterState() {
+        if (!NativeBluetooth.EnsureAndroidBluetoothLoaded()) { return BluetoothAdapterState.Unknown; }
+        nint env = NativeBluetooth.GetAndroidJniEnv();
+        if (env == (nint)0) { return BluetoothAdapterState.Unknown; }
+        if (NativeMemory.InvokeWithCC<int>("c", NativeBluetooth.BtJniFn(env, 19), env, 8) != 0) { return BluetoothAdapterState.Unknown; }
+        try {
+            Marshal.WriteIntPtr(NativeBluetooth.androidScratch, 32, NativeBluetooth.androidActivity);
+            int avail = NativeBluetooth.mBtAvailable != (nint)0
+                ? NativeMemory.InvokeWithCC<int>("c", NativeBluetooth.BtJniFn(env, 119), env, NativeBluetooth.androidBtCls, NativeBluetooth.mBtAvailable, NativeBluetooth.androidScratch + (nint)32)
+                : 0;
+            NativeBluetooth.BtJniClearEx(env);
+            if (avail == 0) { return BluetoothAdapterState.Unsupported; }
+            int enabled = NativeBluetooth.mBtEnabled != (nint)0
+                ? NativeMemory.InvokeWithCC<int>("c", NativeBluetooth.BtJniFn(env, 119), env, NativeBluetooth.androidBtCls, NativeBluetooth.mBtEnabled, NativeBluetooth.androidScratch + (nint)32)
+                : 0;
+            NativeBluetooth.BtJniClearEx(env);
+            return enabled != 0 ? BluetoothAdapterState.PoweredOn : BluetoothAdapterState.PoweredOff;
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.BtJniFn(env, 20), env, (nint)0);
+        }
+    }
+
+    internal static string AndroidAdapterName() {
+        if (!NativeBluetooth.EnsureAndroidBluetoothLoaded() || NativeBluetooth.mBtName == (nint)0) { return ""; }
+        nint env = NativeBluetooth.GetAndroidJniEnv();
+        if (env == (nint)0) { return ""; }
+        if (NativeMemory.InvokeWithCC<int>("c", NativeBluetooth.BtJniFn(env, 19), env, 8) != 0) { return ""; }
+        try {
+            Marshal.WriteIntPtr(NativeBluetooth.androidScratch, 32, NativeBluetooth.androidActivity);
+            nint jstr = NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.BtJniFn(env, 116), env, NativeBluetooth.androidBtCls, NativeBluetooth.mBtName, NativeBluetooth.androidScratch + (nint)32);
+            NativeBluetooth.BtJniClearEx(env);
+            return NativeBluetooth.ReadJString(env, jstr);
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.BtJniFn(env, 20), env, (nint)0);
+        }
+    }
+
+    internal static bool AndroidStartScan(BleScanFilter filter, Action<BleDeviceInfo> onDevice) {
+        if (!NativeBluetooth.EnsureAndroidBluetoothLoaded() || NativeBluetooth.mBtScan == (nint)0) { return false; }
+        nint env = NativeBluetooth.GetAndroidJniEnv();
+        if (env == (nint)0) { return false; }
+        NativeBluetooth.androidScanning = true;
+        string rows = "";
+        if (NativeMemory.InvokeWithCC<int>("c", NativeBluetooth.BtJniFn(env, 19), env, 8) == 0) {
+            try {
+                Marshal.WriteIntPtr(NativeBluetooth.androidScratch, 32, NativeBluetooth.androidActivity);
+                Marshal.WriteInt32(NativeBluetooth.androidScratch, 40, 2500);
+                Marshal.WriteInt32(NativeBluetooth.androidScratch, 44, 0);
+                nint jstr = NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.BtJniFn(env, 116), env, NativeBluetooth.androidBtCls, NativeBluetooth.mBtScan, NativeBluetooth.androidScratch + (nint)32);
+                NativeBluetooth.BtJniClearEx(env);
+                rows = NativeBluetooth.ReadJString(env, jstr);
+            } finally {
+                NativeMemory.InvokeWithCC<nint>("c", NativeBluetooth.BtJniFn(env, 20), env, (nint)0);
+            }
+        }
+        NativeBluetooth.androidScanning = false;
+        NativeBluetooth.EmitParsedMobileRows(rows, filter, onDevice);
+        return true;
+    }
+
+    internal static void AndroidStopScan() {
+        NativeBluetooth.androidScanning = false;
+    }
+
+    internal static bool AndroidIsScanning() {
+        return NativeBluetooth.androidScanning;
+    }
+
+    internal static void EmitParsedMobileRows(string rows, BleScanFilter? filter, Action<BleDeviceInfo>? onDevice) {
+        if (rows == null || rows.Length == 0 || onDevice == null) { return; }
+        List<string> lines = rows.Split("\n");
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i].Trim();
+            if (line.Length == 0) { continue; }
+            List<string> cols = line.Split("\t");
+            if (cols.Count < 1 || cols[0].Length == 0) { continue; }
+            string addr = cols[0];
+            string name = cols.Count > 1 ? cols[1] : "";
+            int rssi = -60;
+            if (cols.Count > 2) {
+                int parsed = 0;
+                if (int.TryParse(cols[2], out parsed)) { rssi = parsed; }
+            }
+            BleDeviceInfo dev = new BleDeviceInfo(addr, addr, name, rssi, true);
+            if (filter == null || filter.Matches(dev)) {
+                onDevice(dev);
+            }
+        }
+    }
+}
+#endif

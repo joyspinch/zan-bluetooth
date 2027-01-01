@@ -1,0 +1,262 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Bluetooth.Ble;
+
+// 移动端 BLE GATT 客户端门面（连接外设、发现服务、读取/写入特征值）：
+//   - Android: JNI 桥接 dev.zan.app.ZanBluetooth.gatt*
+//   - HarmonyOS: 壳工程 GattClientDevice 回调桥接
+public class MobileBleGatt {
+#if ANDROID
+    private static readonly object jniLock = new object();
+    private static bool jniBound = false;
+    private static nint jvm = (nint)0;
+    private static nint activity = (nint)0;
+    private static nint btCls = (nint)0;
+    private static nint scratch = (nint)0;
+    private static nint mConnect = (nint)0;
+    private static nint mDisconnect = (nint)0;
+    private static nint mListSvc = (nint)0;
+    private static nint mRead = (nint)0;
+    private static nint mWrite = (nint)0;
+
+    private static nint JniFn(nint env, int idx) {
+        nint vt = Marshal.ReadIntPtr(env, 0);
+        return Marshal.ReadIntPtr(vt, idx * 8);
+    }
+
+    private static void JniClearEx(nint env) {
+        if (NativeMemory.InvokeWithCC<nint>("c", MobileBleGatt.JniFn(env, 15), env) != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", MobileBleGatt.JniFn(env, 17), env);
+        }
+    }
+
+    private static nint GetEnv() {
+        if (MobileBleGatt.jvm == (nint)0) { return (nint)0; }
+        if (MobileBleGatt.scratch == (nint)0) { MobileBleGatt.scratch = NativeMemory.Alloc(96); }
+        if (MobileBleGatt.scratch == (nint)0) { return (nint)0; }
+        nint vt = Marshal.ReadIntPtr(MobileBleGatt.jvm, 0);
+        nint fnGetEnv = Marshal.ReadIntPtr(vt, 48);
+        Marshal.WriteIntPtr(MobileBleGatt.scratch, 0, (nint)0);
+        int rc = NativeMemory.InvokeWithCC<int>("c", fnGetEnv, MobileBleGatt.jvm, MobileBleGatt.scratch, 65542);
+        if (rc == 0) { return Marshal.ReadIntPtr(MobileBleGatt.scratch, 0); }
+        if (rc == -2) {
+            nint fnAttach = Marshal.ReadIntPtr(vt, 32);
+            Marshal.WriteIntPtr(MobileBleGatt.scratch, 0, (nint)0);
+            if (NativeMemory.InvokeWithCC<int>("c", fnAttach, MobileBleGatt.jvm, MobileBleGatt.scratch, (nint)0) == 0) {
+                return Marshal.ReadIntPtr(MobileBleGatt.scratch, 0);
+            }
+        }
+        return (nint)0;
+    }
+
+    private static nint GetStaticMid(nint env, nint c, string name, string sig) {
+        nint pN = Marshal.StringToHGlobalUtf8(name);
+        nint pS = Marshal.StringToHGlobalUtf8(sig);
+        nint mid = NativeMemory.InvokeWithCC<nint>("c", MobileBleGatt.JniFn(env, 113), env, c, pN, pS);
+        Marshal.FreeHGlobal(pN); Marshal.FreeHGlobal(pS);
+        MobileBleGatt.JniClearEx(env);
+        return mid;
+    }
+
+    private static nint MakeJString(nint env, string s) {
+        nint p = Marshal.StringToHGlobalUtf8(s != null ? s : "");
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.InvokeWithCC<nint>("c", MobileBleGatt.JniFn(env, 167), env, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static string ReadJString(nint env, nint jstr) {
+        if (env == (nint)0 || jstr == (nint)0) { return ""; }
+        nint utf = NativeMemory.InvokeWithCC<nint>("c", MobileBleGatt.JniFn(env, 169), env, jstr, (nint)0);
+        if (utf == (nint)0) { return ""; }
+        try {
+            string? s = Marshal.PtrToStringUtf8(utf);
+            return s != null ? s : "";
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", MobileBleGatt.JniFn(env, 170), env, jstr, utf);
+        }
+    }
+
+    private static bool EnsureLoaded() {
+        lock (MobileBleGatt.jniLock) {
+            if (MobileBleGatt.jniBound) { return MobileBleGatt.btCls != (nint)0; }
+            MobileBleGatt.jniBound = true;
+            nint selfLib = Interop.Load("libmain.so");
+            if (selfLib == (nint)0) { return false; }
+            nint fnCurApp = Interop.Symbol(selfLib, "zan_android_current_app");
+            if (fnCurApp == (nint)0) { return false; }
+            nint app = NativeMemory.InvokeWithCC<nint>("c", fnCurApp);
+            if (app == (nint)0) { return false; }
+            nint act = Marshal.ReadIntPtr(app, 24);
+            if (act == (nint)0) { return false; }
+            MobileBleGatt.jvm = Marshal.ReadIntPtr(act, 8);
+            MobileBleGatt.activity = Marshal.ReadIntPtr(act, 24);
+            if (MobileBleGatt.jvm == (nint)0 || MobileBleGatt.activity == (nint)0) { return false; }
+            nint env = MobileBleGatt.GetEnv();
+            if (env == (nint)0) { return false; }
+            if (NativeMemory.InvokeWithCC<int>("c", MobileBleGatt.JniFn(env, 19), env, 24) != 0) { return false; }
+            try {
+                nint actCls = NativeMemory.InvokeWithCC<nint>("c", MobileBleGatt.JniFn(env, 31), env, MobileBleGatt.activity);
+                nint pGetCl = Marshal.StringToHGlobalUtf8("getClassLoader");
+                nint pGetClSig = Marshal.StringToHGlobalUtf8("()Ljava/lang/ClassLoader;");
+                nint mGetCl = NativeMemory.InvokeWithCC<nint>("c", MobileBleGatt.JniFn(env, 33), env, actCls, pGetCl, pGetClSig);
+                Marshal.FreeHGlobal(pGetCl); Marshal.FreeHGlobal(pGetClSig);
+                MobileBleGatt.JniClearEx(env);
+                if (mGetCl == (nint)0) { return false; }
+                nint loader = NativeMemory.InvokeWithCC<nint>("c", MobileBleGatt.JniFn(env, 36), env, MobileBleGatt.activity, mGetCl, MobileBleGatt.scratch);
+                MobileBleGatt.JniClearEx(env);
+                if (loader == (nint)0) { return false; }
+                nint loaderCls = NativeMemory.InvokeWithCC<nint>("c", MobileBleGatt.JniFn(env, 31), env, loader);
+                nint pLoad = Marshal.StringToHGlobalUtf8("loadClass");
+                nint pLoadSig = Marshal.StringToHGlobalUtf8("(Ljava/lang/String;)Ljava/lang/Class;");
+                nint mLoad = NativeMemory.InvokeWithCC<nint>("c", MobileBleGatt.JniFn(env, 33), env, loaderCls, pLoad, pLoadSig);
+                Marshal.FreeHGlobal(pLoad); Marshal.FreeHGlobal(pLoadSig);
+                MobileBleGatt.JniClearEx(env);
+                if (mLoad == (nint)0) { return false; }
+                nint jClsName = MobileBleGatt.MakeJString(env, "dev.zan.app.ZanBluetooth");
+                if (jClsName == (nint)0) { return false; }
+                Marshal.WriteIntPtr(MobileBleGatt.scratch, 16, jClsName);
+                nint localCls = NativeMemory.InvokeWithCC<nint>("c", MobileBleGatt.JniFn(env, 36), env, loader, mLoad, MobileBleGatt.scratch + (nint)16);
+                MobileBleGatt.JniClearEx(env);
+                if (localCls == (nint)0) { return false; }
+                MobileBleGatt.mConnect = MobileBleGatt.GetStaticMid(env, localCls, "gattConnect", "(Landroid/app/Activity;Ljava/lang/String;I)Z");
+                MobileBleGatt.mDisconnect = MobileBleGatt.GetStaticMid(env, localCls, "gattDisconnect", "(Ljava/lang/String;)V");
+                MobileBleGatt.mListSvc = MobileBleGatt.GetStaticMid(env, localCls, "gattListServices", "(Ljava/lang/String;)Ljava/lang/String;");
+                MobileBleGatt.mRead = MobileBleGatt.GetStaticMid(env, localCls, "gattRead", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+                MobileBleGatt.mWrite = MobileBleGatt.GetStaticMid(env, localCls, "gattWrite", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z");
+                MobileBleGatt.btCls = NativeMemory.InvokeWithCC<nint>("c", MobileBleGatt.JniFn(env, 21), env, localCls);
+                return MobileBleGatt.btCls != (nint)0;
+            } finally {
+                NativeMemory.InvokeWithCC<nint>("c", MobileBleGatt.JniFn(env, 20), env, (nint)0);
+            }
+        }
+    }
+#endif
+
+    public static bool Connect(string address, int timeoutMs = 10000) {
+        if (address == null || address.Length == 0) { return false; }
+#if ANDROID
+        if (!MobileBleGatt.EnsureLoaded() || MobileBleGatt.mConnect == (nint)0) { return false; }
+        nint env = MobileBleGatt.GetEnv();
+        if (env == (nint)0) { return false; }
+        if (NativeMemory.InvokeWithCC<int>("c", MobileBleGatt.JniFn(env, 19), env, 8) != 0) { return false; }
+        try {
+            nint jAddr = MobileBleGatt.MakeJString(env, address);
+            Marshal.WriteIntPtr(MobileBleGatt.scratch, 32, MobileBleGatt.activity);
+            Marshal.WriteIntPtr(MobileBleGatt.scratch, 40, jAddr);
+            Marshal.WriteInt32(MobileBleGatt.scratch, 48, timeoutMs);
+            Marshal.WriteInt32(MobileBleGatt.scratch, 52, 0);
+            int rc = NativeMemory.InvokeWithCC<int>("c", MobileBleGatt.JniFn(env, 119), env, MobileBleGatt.btCls, MobileBleGatt.mConnect, MobileBleGatt.scratch + (nint)32);
+            MobileBleGatt.JniClearEx(env);
+            return rc != 0;
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", MobileBleGatt.JniFn(env, 20), env, (nint)0);
+        }
+#else
+        return false;
+#endif
+    }
+
+    public static void Disconnect(string address) {
+        if (address == null || address.Length == 0) { return; }
+#if ANDROID
+        if (!MobileBleGatt.EnsureLoaded() || MobileBleGatt.mDisconnect == (nint)0) { return; }
+        nint env = MobileBleGatt.GetEnv();
+        if (env == (nint)0) { return; }
+        if (NativeMemory.InvokeWithCC<int>("c", MobileBleGatt.JniFn(env, 19), env, 8) != 0) { return; }
+        try {
+            nint jAddr = MobileBleGatt.MakeJString(env, address);
+            Marshal.WriteIntPtr(MobileBleGatt.scratch, 32, jAddr);
+            NativeMemory.InvokeWithCC<int>("c", MobileBleGatt.JniFn(env, 143), env, MobileBleGatt.btCls, MobileBleGatt.mDisconnect, MobileBleGatt.scratch + (nint)32);
+            MobileBleGatt.JniClearEx(env);
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", MobileBleGatt.JniFn(env, 20), env, (nint)0);
+        }
+#endif
+    }
+
+    public static List<string> ListServices(string address) {
+        List<string> list = new List<string>();
+        if (address == null || address.Length == 0) { return list; }
+#if ANDROID
+        if (!MobileBleGatt.EnsureLoaded() || MobileBleGatt.mListSvc == (nint)0) { return list; }
+        nint env = MobileBleGatt.GetEnv();
+        if (env == (nint)0) { return list; }
+        if (NativeMemory.InvokeWithCC<int>("c", MobileBleGatt.JniFn(env, 19), env, 8) != 0) { return list; }
+        string raw = "";
+        try {
+            nint jAddr = MobileBleGatt.MakeJString(env, address);
+            Marshal.WriteIntPtr(MobileBleGatt.scratch, 32, jAddr);
+            nint jstr = NativeMemory.InvokeWithCC<nint>("c", MobileBleGatt.JniFn(env, 116), env, MobileBleGatt.btCls, MobileBleGatt.mListSvc, MobileBleGatt.scratch + (nint)32);
+            MobileBleGatt.JniClearEx(env);
+            raw = MobileBleGatt.ReadJString(env, jstr);
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", MobileBleGatt.JniFn(env, 20), env, (nint)0);
+        }
+        if (raw.Length > 0) {
+            List<string> lines = raw.Split("\n");
+            for (int i = 0; i < lines.Count; i = i + 1) {
+                string s = lines[i].Trim();
+                if (s.Length > 0) { list.Add(s); }
+            }
+        }
+#endif
+        return list;
+    }
+
+    public static byte[]? ReadCharacteristic(string address, string serviceUuid, string charUuid) {
+        if (address == null || serviceUuid == null || charUuid == null) { return null; }
+#if ANDROID
+        if (!MobileBleGatt.EnsureLoaded() || MobileBleGatt.mRead == (nint)0) { return null; }
+        nint env = MobileBleGatt.GetEnv();
+        if (env == (nint)0) { return null; }
+        if (NativeMemory.InvokeWithCC<int>("c", MobileBleGatt.JniFn(env, 19), env, 8) != 0) { return null; }
+        string b64 = "";
+        try {
+            nint jAddr = MobileBleGatt.MakeJString(env, address);
+            nint jSvc = MobileBleGatt.MakeJString(env, serviceUuid);
+            nint jCh = MobileBleGatt.MakeJString(env, charUuid);
+            Marshal.WriteIntPtr(MobileBleGatt.scratch, 32, jAddr);
+            Marshal.WriteIntPtr(MobileBleGatt.scratch, 40, jSvc);
+            Marshal.WriteIntPtr(MobileBleGatt.scratch, 48, jCh);
+            nint jstr = NativeMemory.InvokeWithCC<nint>("c", MobileBleGatt.JniFn(env, 116), env, MobileBleGatt.btCls, MobileBleGatt.mRead, MobileBleGatt.scratch + (nint)32);
+            MobileBleGatt.JniClearEx(env);
+            b64 = MobileBleGatt.ReadJString(env, jstr);
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", MobileBleGatt.JniFn(env, 20), env, (nint)0);
+        }
+        if (b64.Length == 0) { return null; }
+        try { return Convert.FromBase64String(b64); } catch (Exception) { return null; }
+#else
+        return null;
+#endif
+    }
+
+    public static bool WriteCharacteristic(string address, string serviceUuid, string charUuid, byte[] data) {
+        if (address == null || serviceUuid == null || charUuid == null || data == null) { return false; }
+#if ANDROID
+        if (!MobileBleGatt.EnsureLoaded() || MobileBleGatt.mWrite == (nint)0) { return false; }
+        nint env = MobileBleGatt.GetEnv();
+        if (env == (nint)0) { return false; }
+        if (NativeMemory.InvokeWithCC<int>("c", MobileBleGatt.JniFn(env, 19), env, 8) != 0) { return false; }
+        try {
+            nint jAddr = MobileBleGatt.MakeJString(env, address);
+            nint jSvc = MobileBleGatt.MakeJString(env, serviceUuid);
+            nint jCh = MobileBleGatt.MakeJString(env, charUuid);
+            nint jB64 = MobileBleGatt.MakeJString(env, Convert.ToBase64String(data));
+            Marshal.WriteIntPtr(MobileBleGatt.scratch, 32, jAddr);
+            Marshal.WriteIntPtr(MobileBleGatt.scratch, 40, jSvc);
+            Marshal.WriteIntPtr(MobileBleGatt.scratch, 48, jCh);
+            Marshal.WriteIntPtr(MobileBleGatt.scratch, 56, jB64);
+            int rc = NativeMemory.InvokeWithCC<int>("c", MobileBleGatt.JniFn(env, 119), env, MobileBleGatt.btCls, MobileBleGatt.mWrite, MobileBleGatt.scratch + (nint)32);
+            MobileBleGatt.JniClearEx(env);
+            return rc != 0;
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", MobileBleGatt.JniFn(env, 20), env, (nint)0);
+        }
+#else
+        return false;
+#endif
+    }
+}

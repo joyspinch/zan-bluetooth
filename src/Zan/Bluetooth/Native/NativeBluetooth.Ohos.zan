@@ -1,0 +1,70 @@
+#if OHOS
+using System;
+using System.Collections.Generic;
+using Zan.Bluetooth;
+using Zan.Bluetooth.Ble;
+
+namespace Zan.Bluetooth.Native;
+
+// HarmonyOS (OHOS) 蓝牙后端：对接 Index.ets @kit.ConnectivityKit 回调。
+internal static partial class NativeBluetooth {
+    public static Func<bool>? OnOhosIsEnabled;
+    public static Action<int>? OnOhosStartScan;
+    private static bool ohosScanning = false;
+    private static BleScanFilter? ohosActiveFilter;
+    private static Action<BleDeviceInfo>? ohosActiveCallback;
+
+    public static void DispatchOhosScanResult(string rows) {
+        NativeBluetooth.ohosScanning = false;
+        BleScanFilter? f = NativeBluetooth.ohosActiveFilter;
+        Action<BleDeviceInfo>? cb = NativeBluetooth.ohosActiveCallback;
+        if (rows == null || rows.Length == 0 || cb == null) { return; }
+        List<string> lines = rows.Split("\n");
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i].Trim();
+            if (line.Length == 0) { continue; }
+            List<string> cols = line.Split("\t");
+            if (cols.Count < 1 || cols[0].Length == 0) { continue; }
+            string addr = cols[0];
+            string name = cols.Count > 1 ? cols[1] : "";
+            int rssi = -60;
+            if (cols.Count > 2) {
+                int parsed = 0;
+                if (int.TryParse(cols[2], out parsed)) { rssi = parsed; }
+            }
+            BleDeviceInfo dev = new BleDeviceInfo(addr, addr, name, rssi, true);
+            if (f == null || f.Matches(dev)) {
+                cb(dev);
+            }
+        }
+    }
+
+    internal static BluetoothAdapterState OhosAdapterState() {
+        Func<bool>? cb = NativeBluetooth.OnOhosIsEnabled;
+        if (cb == null) { return BluetoothAdapterState.Unknown; }
+        return cb() ? BluetoothAdapterState.PoweredOn : BluetoothAdapterState.PoweredOff;
+    }
+
+    internal static string OhosAdapterName() {
+        return "OHOS.Bluetooth";
+    }
+
+    internal static bool OhosStartScan(BleScanFilter filter, Action<BleDeviceInfo> onDevice) {
+        Action<int>? cb = NativeBluetooth.OnOhosStartScan;
+        if (cb == null) { return false; }
+        NativeBluetooth.ohosActiveFilter = filter;
+        NativeBluetooth.ohosActiveCallback = onDevice;
+        NativeBluetooth.ohosScanning = true;
+        cb(2500);
+        return true;
+    }
+
+    internal static void OhosStopScan() {
+        NativeBluetooth.ohosScanning = false;
+    }
+
+    internal static bool OhosIsScanning() {
+        return NativeBluetooth.ohosScanning;
+    }
+}
+#endif
