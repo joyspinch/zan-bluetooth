@@ -6,7 +6,7 @@ using Zan.Bluetooth;
 
 namespace Zan.Bluetooth.Classic;
 
-// 经典蓝牙 RFCOMM / SPP 串口流扁平客户端（Linux 内核 AF_BLUETOOTH 原生直连，内置零虚接口内存环回仿真）。
+// 经典蓝牙 RFCOMM / SPP 串口流扁平客户端（支持 Linux AF_BLUETOOTH、Windows Winsock2 AF_BTH、macOS IOBluetooth 原生直连，并内置零虚接口内存环回仿真）。
 [ThreadSafe]
 public class RfcommClient : IDisposable {
     public const string SppServiceUuid = "00001101-0000-1000-8000-00805f9b34fb";
@@ -23,6 +23,24 @@ public class RfcommClient : IDisposable {
     private List<byte> simRxBuf = new List<byte>();
     private int simRxHead = 0;
     private List<byte> simTxLog = new List<byte>();
+
+    private static int HexVal(int c) {
+        if (c >= 48 && c <= 57) { return c - 48; }
+        if (c >= 65 && c <= 70) { return c - 55; }
+        if (c >= 97 && c <= 102) { return c - 87; }
+        return -1;
+    }
+
+    private static bool ParseBdAddr(string mac, nint dst6) {
+        if (mac == null || mac.Length != 17) { return false; }
+        for (int i = 0; i < 6; i = i + 1) {
+            int hi = RfcommClient.HexVal(mac[i * 3] & 255);
+            int lo = RfcommClient.HexVal(mac[i * 3 + 1] & 255);
+            if (hi < 0 || lo < 0) { return false; }
+            Marshal.WriteByte(dst6, 5 - i, (byte)((hi << 4) | lo));
+        }
+        return true;
+    }
 
 #if LINUX && !ANDROID && !OHOS
     private int sockFd = -1;
@@ -46,23 +64,172 @@ public class RfcommClient : IDisposable {
         }
         return RfcommClient.fnSocket != (nint)0;
     }
+#elif WINDOWS
+    private nint winSock = (nint)(-1);
+    private static bool winLibLoaded = false;
+    private static bool winWsaReady = false;
+    private static nint fnWsaStartup = (nint)0;
+    private static nint fnWinSocket = (nint)0;
+    private static nint fnWinConnect = (nint)0;
+    private static nint fnWinSend = (nint)0;
+    private static nint fnWinRecv = (nint)0;
+    private static nint fnWinCloseSocket = (nint)0;
+    private static nint fnWinSetSockOpt = (nint)0;
 
-    private static bool ParseBdAddr(string mac, nint dst6) {
-        if (mac == null || mac.Length != 17) { return false; }
-        for (int i = 0; i < 6; i = i + 1) {
-            int hi = RfcommClient.HexVal(mac[i * 3] & 255);
-            int lo = RfcommClient.HexVal(mac[i * 3 + 1] & 255);
-            if (hi < 0 || lo < 0) { return false; }
-            Marshal.WriteByte(dst6, 5 - i, (byte)((hi << 4) | lo));
+    private static bool EnsureWinSocket() {
+        if (RfcommClient.winLibLoaded) { return RfcommClient.winWsaReady && RfcommClient.fnWinSocket != (nint)0; }
+        RfcommClient.winLibLoaded = true;
+        nint ws2 = Interop.Load("ws2_32.dll");
+        if (ws2 != (nint)0) {
+            RfcommClient.fnWsaStartup = Interop.Symbol(ws2, "WSAStartup");
+            RfcommClient.fnWinSocket = Interop.Symbol(ws2, "socket");
+            RfcommClient.fnWinConnect = Interop.Symbol(ws2, "connect");
+            RfcommClient.fnWinSend = Interop.Symbol(ws2, "send");
+            RfcommClient.fnWinRecv = Interop.Symbol(ws2, "recv");
+            RfcommClient.fnWinCloseSocket = Interop.Symbol(ws2, "closesocket");
+            RfcommClient.fnWinSetSockOpt = Interop.Symbol(ws2, "setsockopt");
+            if (RfcommClient.fnWsaStartup != (nint)0) {
+                nint wsaData = NativeMemory.Alloc(512);
+                if (wsaData != (nint)0) {
+                    NativeMemory.Fill(wsaData, 0, 512);
+                    int rc = NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnWsaStartup, 0x0202, wsaData);
+                    NativeMemory.Free(wsaData);
+                    RfcommClient.winWsaReady = (rc == 0);
+                }
+            }
         }
-        return true;
+        return RfcommClient.winWsaReady && RfcommClient.fnWinSocket != (nint)0;
+    }
+#elif MACOS
+    private nint macChannel = (nint)0;
+    private nint macDelegate = (nint)0;
+    private bool macClosed = false;
+    private List<byte> macRxBuf = new List<byte>();
+    private int macRxHead = 0;
+
+    private static object macStaticLock = new object();
+    private static bool macLibLoaded = false;
+    private static nint fnObjcGetClass = (nint)0;
+    private static nint fnSelReg = (nint)0;
+    private static nint fnMsgSend = (nint)0;
+    private static nint fnAllocClass = (nint)0;
+    private static nint fnAddMethod = (nint)0;
+    private static nint fnRegClass = (nint)0;
+    private static nint macDelegateCls = (nint)0;
+    private static Dict<nint, RfcommClient>? macDelegates = null;
+
+    private static nint MacClass(string name) {
+        if (RfcommClient.fnObjcGetClass == (nint)0) { return (nint)0; }
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.InvokeWithCC<nint>("c", RfcommClient.fnObjcGetClass, p); }
+        finally { Marshal.FreeHGlobal(p); }
     }
 
-    private static int HexVal(int c) {
-        if (c >= 48 && c <= 57) { return c - 48; }
-        if (c >= 65 && c <= 70) { return c - 55; }
-        if (c >= 97 && c <= 102) { return c - 87; }
-        return -1;
+    private static nint MacSel(string name) {
+        if (RfcommClient.fnSelReg == (nint)0) { return (nint)0; }
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.InvokeWithCC<nint>("c", RfcommClient.fnSelReg, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static nint MacNsStr(string text) {
+        nint cls = RfcommClient.MacClass("NSString");
+        nint sel = RfcommClient.MacSel("stringWithUTF8String:");
+        if (cls == (nint)0 || sel == (nint)0) { return (nint)0; }
+        nint p = Marshal.StringToHGlobalUtf8(text);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.InvokeWithCC<nint>("c", RfcommClient.fnMsgSend, cls, sel, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnMacRfcommData(nint self, nint cmd, nint channel, nint dataPtr, ulong dataLen) {
+        if (self == (nint)0 || dataPtr == (nint)0 || dataLen == 0UL) { return; }
+        RfcommClient? client = null;
+        lock (RfcommClient.macStaticLock) {
+            Dict<nint, RfcommClient>? map = RfcommClient.macDelegates;
+            if (map != null && map.ContainsKey(self)) {
+                client = map[self];
+            }
+        }
+        if (client == null) { return; }
+        int count = dataLen > 65536UL ? 65536 : (int)dataLen;
+        lock (client.sync) {
+            for (int i = 0; i < count; i = i + 1) {
+                client.macRxBuf.Add(Marshal.ReadByte(dataPtr, i));
+            }
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnMacRfcommClosed(nint self, nint cmd, nint channel) {
+        if (self == (nint)0) { return; }
+        RfcommClient? client = null;
+        lock (RfcommClient.macStaticLock) {
+            Dict<nint, RfcommClient>? map = RfcommClient.macDelegates;
+            if (map != null && map.ContainsKey(self)) {
+                client = map[self];
+            }
+        }
+        if (client == null) { return; }
+        lock (client.sync) {
+            client.macClosed = true;
+        }
+    }
+
+    private static bool EnsureMacIoBluetooth() {
+        lock (RfcommClient.macStaticLock) {
+            if (RfcommClient.macLibLoaded) {
+                return RfcommClient.fnMsgSend != (nint)0 && RfcommClient.macDelegateCls != (nint)0;
+            }
+            RfcommClient.macLibLoaded = true;
+            RfcommClient.macDelegates = new Dict<nint, RfcommClient>();
+            nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+            nint iobt = Interop.Load("/System/Library/Frameworks/IOBluetooth.framework/IOBluetooth");
+            Interop.Load("/System/Library/Frameworks/Foundation.framework/Foundation");
+            if (objc == (nint)0 || iobt == (nint)0) { return false; }
+            RfcommClient.fnObjcGetClass = Interop.Symbol(objc, "objc_getClass");
+            RfcommClient.fnSelReg = Interop.Symbol(objc, "sel_registerName");
+            RfcommClient.fnMsgSend = Interop.Symbol(objc, "objc_msgSend");
+            RfcommClient.fnAllocClass = Interop.Symbol(objc, "objc_allocateClassPair");
+            RfcommClient.fnAddMethod = Interop.Symbol(objc, "class_addMethod");
+            RfcommClient.fnRegClass = Interop.Symbol(objc, "objc_registerClassPair");
+            if (RfcommClient.fnMsgSend == (nint)0) { return false; }
+            nint existing = RfcommClient.MacClass("ZanRfcommDelegate");
+            if (existing != (nint)0) {
+                RfcommClient.macDelegateCls = existing;
+                return true;
+            }
+            nint nsObj = RfcommClient.MacClass("NSObject");
+            if (nsObj == (nint)0 || RfcommClient.fnAllocClass == (nint)0 || RfcommClient.fnAddMethod == (nint)0 || RfcommClient.fnRegClass == (nint)0) {
+                return false;
+            }
+            nint clsName = Marshal.StringToHGlobalUtf8("ZanRfcommDelegate");
+            nint dataTypes = Marshal.StringToHGlobalUtf8("v@:@^vQ");
+            nint closeTypes = Marshal.StringToHGlobalUtf8("v@:@");
+            try {
+                if (clsName != (nint)0 && dataTypes != (nint)0 && closeTypes != (nint)0) {
+                    nint cls = NativeMemory.InvokeWithCC<nint>("c", RfcommClient.fnAllocClass, nsObj, clsName, 0L);
+                    if (cls != (nint)0) {
+                        NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnAddMethod, cls,
+                            RfcommClient.MacSel("rfcommChannelData:data:length:"),
+                            NativeMemory.FunctionPointer(RfcommClient.OnMacRfcommData), dataTypes);
+                        NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnAddMethod, cls,
+                            RfcommClient.MacSel("rfcommChannelClosed:"),
+                            NativeMemory.FunctionPointer(RfcommClient.OnMacRfcommClosed), closeTypes);
+                        NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnRegClass, cls);
+                        RfcommClient.macDelegateCls = cls;
+                    }
+                }
+            } finally {
+                if (clsName != (nint)0) { Marshal.FreeHGlobal(clsName); }
+                if (dataTypes != (nint)0) { Marshal.FreeHGlobal(dataTypes); }
+                if (closeTypes != (nint)0) { Marshal.FreeHGlobal(closeTypes); }
+            }
+            return RfcommClient.macDelegateCls != (nint)0;
+        }
     }
 #endif
 
@@ -92,6 +259,10 @@ public class RfcommClient : IDisposable {
             }
 #if LINUX && !ANDROID && !OHOS
             lock (this.sync) { return this.sockFd >= 0; }
+#elif WINDOWS
+            lock (this.sync) { return this.winSock != (nint)(-1); }
+#elif MACOS
+            lock (this.sync) { return this.macChannel != (nint)0 && !this.macClosed; }
 #else
             return false;
 #endif
@@ -103,6 +274,10 @@ public class RfcommClient : IDisposable {
             if (this.simulated) { return "Mock.RFCOMM"; }
 #if LINUX && !ANDROID && !OHOS
             return "Linux.RFCOMM";
+#elif WINDOWS
+            return "Windows.RFCOMM";
+#elif MACOS
+            return "macOS.IOBluetooth.RFCOMM";
 #else
             return "Unsupported";
 #endif
@@ -199,6 +374,119 @@ public class RfcommClient : IDisposable {
                 NativeMemory.Free(sa);
             }
         }
+#elif WINDOWS
+        lock (this.sync) {
+            if (!RfcommClient.EnsureWinSocket()) {
+                throw new BluetoothException(BluetoothError.Unsupported, "Failed to initialize Winsock2 ws2_32.dll.");
+            }
+            if (this.winSock != (nint)(-1)) {
+                if (RfcommClient.fnWinCloseSocket != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnWinCloseSocket, this.winSock);
+                }
+                this.winSock = (nint)(-1);
+            }
+            // AF_BTH = 32, SOCK_STREAM = 1, BTHPROTO_RFCOMM = 3
+            nint sock = NativeMemory.InvokeWithCC<nint>("c", RfcommClient.fnWinSocket, 32, 1, 3);
+            if (sock == (nint)(-1)) {
+                throw new BluetoothException(BluetoothError.ConnectionFailed, "Windows AF_BTH socket creation failed.");
+            }
+            // SOCKADDR_BTH (1-byte packed, 30 bytes):
+            // [0..1]   USHORT addressFamily = 32
+            // [2..9]   BTH_ADDR btAddr (48-bit little-endian MAC + 2 zero bytes)
+            // [10..25] GUID serviceClassId (all zeros when explicit port is set)
+            // [26..29] ULONG port = channel
+            nint sa = NativeMemory.Alloc(32);
+            if (sa == (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnWinCloseSocket, sock);
+                throw new BluetoothException(BluetoothError.IoError, "Out of native memory.");
+            }
+            try {
+                NativeMemory.Fill(sa, 0, 32);
+                Marshal.WriteByte(sa, 0, 32);
+                Marshal.WriteByte(sa, 1, 0);
+                if (!RfcommClient.ParseBdAddr(parsed.Value, sa + (nint)2)) {
+                    NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnWinCloseSocket, sock);
+                    throw new BluetoothException(BluetoothError.InvalidArgument, "Invalid MAC address: " + parsed.Value);
+                }
+                Marshal.WriteInt32(sa, 26, channel);
+                int rc = NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnWinConnect, sock, sa, 30);
+                if (rc != 0) {
+                    NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnWinCloseSocket, sock);
+                    throw new BluetoothException(BluetoothError.ConnectionFailed, "Windows RFCOMM connect failed.");
+                }
+                this.winSock = sock;
+                this.simAddress = parsed.Value;
+                this.simChannel = channel;
+                return true;
+            } finally {
+                NativeMemory.Free(sa);
+            }
+        }
+#elif MACOS
+        if (!RfcommClient.EnsureMacIoBluetooth()) {
+            throw new BluetoothException(BluetoothError.Unsupported, "Failed to load macOS IOBluetooth.framework.");
+        }
+        this.DisconnectCore();
+        nint devCls = RfcommClient.MacClass("IOBluetoothDevice");
+        if (devCls == (nint)0) {
+            throw new BluetoothException(BluetoothError.Unsupported, "IOBluetoothDevice class unavailable.");
+        }
+        string dashAddr = parsed.Value.Replace(":", "-");
+        nint device = NativeMemory.InvokeWithCC<nint>("c", RfcommClient.fnMsgSend,
+            devCls, RfcommClient.MacSel("deviceWithAddressString:"), RfcommClient.MacNsStr(dashAddr));
+        if (device == (nint)0) {
+            throw new BluetoothException(BluetoothError.DeviceNotFound, "IOBluetoothDevice not found: " + parsed.Value);
+        }
+        nint delAlloc = NativeMemory.InvokeWithCC<nint>("c", RfcommClient.fnMsgSend,
+            RfcommClient.macDelegateCls, RfcommClient.MacSel("alloc"));
+        nint delObj = delAlloc != (nint)0
+            ? NativeMemory.InvokeWithCC<nint>("c", RfcommClient.fnMsgSend, delAlloc, RfcommClient.MacSel("init"))
+            : (nint)0;
+        if (delObj == (nint)0) {
+            throw new BluetoothException(BluetoothError.IoError, "Failed to allocate IOBluetooth RFCOMM delegate.");
+        }
+        lock (RfcommClient.macStaticLock) {
+            Dict<nint, RfcommClient>? map = RfcommClient.macDelegates;
+            if (map != null) {
+                map[delObj] = this;
+            }
+        }
+        nint outCh = NativeMemory.Alloc(8);
+        if (outCh == (nint)0) {
+            lock (RfcommClient.macStaticLock) {
+                Dict<nint, RfcommClient>? map = RfcommClient.macDelegates;
+                if (map != null) { map.Remove(delObj); }
+            }
+            NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnMsgSend, delObj, RfcommClient.MacSel("release"));
+            throw new BluetoothException(BluetoothError.IoError, "Out of native memory.");
+        }
+        try {
+            Marshal.WriteIntPtr(outCh, 0, (nint)0);
+            int st = NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnMsgSend, device,
+                RfcommClient.MacSel("openRFCOMMChannelSync:withChannelID:delegate:"), outCh, channel, delObj);
+            nint ch = Marshal.ReadIntPtr(outCh, 0);
+            if (st != 0 || ch == (nint)0) {
+                lock (RfcommClient.macStaticLock) {
+                    Dict<nint, RfcommClient>? map = RfcommClient.macDelegates;
+                    if (map != null) { map.Remove(delObj); }
+                }
+                NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnMsgSend, delObj, RfcommClient.MacSel("release"));
+                throw new BluetoothException(BluetoothError.ConnectionFailed, "macOS IOBluetooth RFCOMM open failed.");
+            }
+            NativeMemory.InvokeWithCC<nint>("c", RfcommClient.fnMsgSend, ch, RfcommClient.MacSel("retain"));
+            lock (this.sync) {
+                this.macChannel = ch;
+                this.macDelegate = delObj;
+                this.macClosed = false;
+                this.macRxBuf.Clear();
+                this.macRxHead = 0;
+                this.simAddress = parsed.Value;
+                this.simChannel = channel;
+            }
+            return true;
+        } finally {
+            NativeMemory.Free(outCh);
+        }
 #else
         throw new BluetoothException(BluetoothError.Unsupported, "Native RFCOMM transport is not active on this platform.");
 #endif
@@ -237,6 +525,36 @@ public class RfcommClient : IDisposable {
             if (n < 0L) { throw new BluetoothException(BluetoothError.IoError, "RFCOMM write failed."); }
             return (int)n;
         }
+#elif WINDOWS
+        lock (this.sync) {
+            if (this.winSock == (nint)(-1)) {
+                throw new BluetoothException(BluetoothError.Disconnected, "RFCOMM client is not connected.");
+            }
+            int n = NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnWinSend, this.winSock, (nint)data + (nint)offset, len, 0);
+            if (n < 0) { throw new BluetoothException(BluetoothError.IoError, "Windows RFCOMM send failed."); }
+            return n;
+        }
+#elif MACOS
+        nint ch = (nint)0;
+        lock (this.sync) {
+            if (this.macChannel == (nint)0 || this.macClosed) {
+                throw new BluetoothException(BluetoothError.Disconnected, "RFCOMM client is not connected.");
+            }
+            ch = this.macChannel;
+        }
+        int sent = 0;
+        nint selWrite = RfcommClient.MacSel("writeSync:length:");
+        while (sent < len) {
+            int chunk = len - sent;
+            if (chunk > 65535) { chunk = 65535; }
+            int st = NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnMsgSend, ch, selWrite,
+                (nint)data + (nint)(offset + sent), chunk);
+            if (st != 0) {
+                throw new BluetoothException(BluetoothError.IoError, "macOS IOBluetooth RFCOMM write failed.");
+            }
+            sent = sent + chunk;
+        }
+        return sent;
 #else
         throw new BluetoothException(BluetoothError.Disconnected, "RFCOMM client is not connected.");
 #endif
@@ -282,6 +600,49 @@ public class RfcommClient : IDisposable {
             if (n < 0L) { throw new BluetoothException(BluetoothError.IoError, "RFCOMM read failed."); }
             return (int)n;
         }
+#elif WINDOWS
+        lock (this.sync) {
+            if (this.winSock == (nint)(-1)) {
+                throw new BluetoothException(BluetoothError.Disconnected, "RFCOMM client is not connected.");
+            }
+            if (timeoutMs > 0 && RfcommClient.fnWinSetSockOpt != (nint)0) {
+                nint tv = NativeMemory.Alloc(4);
+                if (tv != (nint)0) {
+                    Marshal.WriteInt32(tv, 0, timeoutMs);
+                    // SOL_SOCKET = 0xFFFF, SO_RCVTIMEO = 0x1006
+                    NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnWinSetSockOpt, this.winSock, 0xFFFF, 0x1006, tv, 4);
+                    NativeMemory.Free(tv);
+                }
+            }
+            int n = NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnWinRecv, this.winSock, (nint)buffer + (nint)offset, len, 0);
+            if (n < 0) { throw new BluetoothException(BluetoothError.IoError, "Windows RFCOMM recv failed."); }
+            return n;
+        }
+#elif MACOS
+        long startMs = Stopwatch.GetMilliseconds();
+        int waitMs = timeoutMs > 0 ? timeoutMs : 5000;
+        while (true) {
+            int got = 0;
+            bool closed = false;
+            lock (this.sync) {
+                if (this.macChannel == (nint)0) {
+                    throw new BluetoothException(BluetoothError.Disconnected, "RFCOMM client is not connected.");
+                }
+                while (got < len && this.macRxHead < this.macRxBuf.Count) {
+                    buffer[offset + got] = this.macRxBuf[this.macRxHead];
+                    this.macRxHead = this.macRxHead + 1;
+                    got = got + 1;
+                }
+                if (this.macRxHead >= this.macRxBuf.Count && this.macRxBuf.Count > 0) {
+                    this.macRxBuf.Clear();
+                    this.macRxHead = 0;
+                }
+                closed = this.macClosed;
+            }
+            if (got > 0 || closed) { return got; }
+            if (Stopwatch.GetMilliseconds() - startMs >= (long)waitMs) { return 0; }
+            Thread.Sleep(5);
+        }
 #else
         throw new BluetoothException(BluetoothError.Disconnected, "RFCOMM client is not connected.");
 #endif
@@ -310,6 +671,38 @@ public class RfcommClient : IDisposable {
     }
 
     private void DisconnectCore() {
+#if MACOS
+        nint chToClose = (nint)0;
+        nint delToRelease = (nint)0;
+        lock (this.sync) {
+            if (this.simulated) {
+                this.simConnected = false;
+                return;
+            }
+            chToClose = this.macChannel;
+            delToRelease = this.macDelegate;
+            this.macChannel = (nint)0;
+            this.macDelegate = (nint)0;
+            this.macClosed = true;
+            this.macRxBuf.Clear();
+            this.macRxHead = 0;
+        }
+        if (delToRelease != (nint)0) {
+            lock (RfcommClient.macStaticLock) {
+                Dict<nint, RfcommClient>? map = RfcommClient.macDelegates;
+                if (map != null) {
+                    map.Remove(delToRelease);
+                }
+            }
+        }
+        if (chToClose != (nint)0 && RfcommClient.fnMsgSend != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnMsgSend, chToClose, RfcommClient.MacSel("closeChannel"));
+            NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnMsgSend, chToClose, RfcommClient.MacSel("release"));
+        }
+        if (delToRelease != (nint)0 && RfcommClient.fnMsgSend != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnMsgSend, delToRelease, RfcommClient.MacSel("release"));
+        }
+#else
         lock (this.sync) {
             if (this.simulated) {
                 this.simConnected = false;
@@ -320,7 +713,13 @@ public class RfcommClient : IDisposable {
                 NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnClose, this.sockFd);
                 this.sockFd = -1;
             }
+#elif WINDOWS
+            if (this.winSock != (nint)(-1) && RfcommClient.fnWinCloseSocket != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", RfcommClient.fnWinCloseSocket, this.winSock);
+                this.winSock = (nint)(-1);
+            }
 #endif
         }
+#endif
     }
 }

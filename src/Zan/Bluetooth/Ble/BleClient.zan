@@ -21,6 +21,15 @@ internal class BlePayloadSnapshot {
     }
 }
 
+[ThreadSafe]
+internal class BleNotificationHandlerBox {
+    public readonly Action<BleNotificationEvent>? Handler;
+
+    public BleNotificationHandlerBox(Action<BleNotificationEvent>? handler) {
+        this.Handler = handler;
+    }
+}
+
 // BLE GATT 客户端：封装连接生命周期、服务/特征值发现、读写与 Notify/Indicate 订阅。
 [ThreadSafe]
 public class BleClient : IDisposable {
@@ -133,7 +142,7 @@ public class BleClient : IDisposable {
         return await Task.Run(() => this.WriteWithoutResponse(serviceUuid, charUuid, snap.Bytes, timeoutMs));
     }
 
-    public bool Subscribe(string serviceUuid, string charUuid, Action<BleNotificationEvent> handler = null, int timeoutMs = 5000) {
+    public bool Subscribe(string serviceUuid, string charUuid, Action<BleNotificationEvent>? handler = null, int timeoutMs = 5000) {
         this.EnsureConnected();
         string sUuid = BluetoothUuid.Parse(serviceUuid)!.Value;
         string cUuid = BluetoothUuid.Parse(charUuid)!.Value;
@@ -144,8 +153,9 @@ public class BleClient : IDisposable {
         }, timeoutMs > 0 ? timeoutMs : 5000);
     }
 
-    public async bool SubscribeAsync(string serviceUuid, string charUuid, Action<BleNotificationEvent> handler = null, int timeoutMs = 5000) {
-        return await Task.Run(() => this.Subscribe(serviceUuid, charUuid, handler, timeoutMs));
+    public async bool SubscribeAsync(string serviceUuid, string charUuid, Action<BleNotificationEvent>? handler = null, int timeoutMs = 5000) {
+        BleNotificationHandlerBox box = new BleNotificationHandlerBox(handler);
+        return await Task.Run(() => this.Subscribe(serviceUuid, charUuid, box.Handler, timeoutMs));
     }
 
     public bool Unsubscribe(string serviceUuid, string charUuid, int timeoutMs = 5000) {
